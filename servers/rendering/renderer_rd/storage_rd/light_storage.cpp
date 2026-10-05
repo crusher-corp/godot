@@ -1589,6 +1589,14 @@ void LightStorage::_reflection_atlas_clear(ReflectionAtlas *p_reflection_atlas) 
 	RD::get_singleton()->free_rid(p_reflection_atlas->reflection);
 	p_reflection_atlas->reflection = RID();
 
+	for (int i = 0; i < 6; i++) {
+		RD::get_singleton()->free_rid(p_reflection_atlas->color_fbs[i]);
+		p_reflection_atlas->color_fbs[i] = RID();
+
+		RD::get_singleton()->free_rid(p_reflection_atlas->color_views[i]);
+		p_reflection_atlas->color_views[i] = RID();
+	}
+
 	RD::get_singleton()->free_rid(p_reflection_atlas->color_buffer);
 	p_reflection_atlas->color_buffer = RID();
 
