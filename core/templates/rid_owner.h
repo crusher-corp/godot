@@ -378,7 +378,9 @@ public:
 		}
 		for (size_t i = 0; i < max_alloc; i++) {
 			uint64_t validator = chunks[i / elements_in_chunk][i % elements_in_chunk].validator;
-			if (validator != 0xFFFFFFFF) {
+			// Skip free and uninitialized slots. An uninitialized RID's validator carries the
+			// uninitialized bit, so get_or_null() would accept it and hand out unconstructed memory.
+			if (validator != 0xFFFFFFFF && !(validator & 0x80000000)) {
 				owned.push_back(_make_from_id((validator << 32) | i));
 			}
 		}
