@@ -1553,6 +1553,9 @@ void fragment_shader(in SceneData scene_data) {
 	vec3 vertex_ddx = dFdx(vertex);
 	vec3 vertex_ddy = dFdy(vertex);
 
+	vec3 undecaled_albedo = albedo;
+	vec3 undecaled_emission = emission;
+
 	{ // process decals
 
 		uint cluster_decal_offset = cluster_offset + implementation_data.cluster_type_size * 3;
@@ -1651,6 +1654,10 @@ void fragment_shader(in SceneData scene_data) {
 				}
 			}
 		}
+	}
+
+	if (albedo != undecaled_albedo) {
+		emission += decal_emission_change(undecaled_emission, undecaled_albedo, albedo);
 	}
 
 	//pack albedo until needed again, saves 2 VGPRs in the meantime
