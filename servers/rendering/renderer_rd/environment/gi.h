@@ -854,6 +854,8 @@ public:
 		RID lightprobe_hit_cache_version_data;
 		RID lightprobe_moving_average;
 		RID lightprobe_moving_average_history;
+		RID lightprobe_correction_sum;
+		RID lightprobe_correction;
 		RID lightprobe_neighbour_visibility_map;
 		RID lightprobe_geometry_proximity_map;
 		RID lightprobe_camera_visibility_map;

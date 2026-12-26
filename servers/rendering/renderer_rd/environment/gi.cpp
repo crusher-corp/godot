@@ -506,6 +506,13 @@ void GI::HDDAGI::create(RID p_env, const Vector3 &p_world_anchor, const Vector3 
 				tf_moving_average.height = 1;
 			}
 			lightprobe_moving_average = create_clear_texture(tf_moving_average, String("HDDAGI Lighprobe Moving Average"));
+
+			RD::TextureFormat tf_correction = tf_cache_data;
+			tf_correction.array_layers = cascades.size();
+			tf_correction.format = RD::DATA_FORMAT_R32G32B32A32_SFLOAT;
+			lightprobe_correction_sum = create_clear_texture(tf_correction, String("HDDAGI Lightprobe Correction Sum"));
+			tf_correction.format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
+			lightprobe_correction = create_clear_texture(tf_correction, String("HDDAGI Lightprobe Correction"));
 		}
 
 		RD::TextureFormat tf_ambient = tf_lightprobes;
@@ -765,6 +772,8 @@ void GI::HDDAGI::render_region(Ref<RenderSceneBuffersRD> p_render_buffers, int p
 		RD::get_singleton()->texture_clear(lightprobe_hit_cache_version_data, Color(0, 0, 0, 0), 0, 1, cascade * frames_to_converge, frames_to_converge);
 		RD::get_singleton()->texture_clear(lightprobe_moving_average_history, Color(0, 0, 0, 0), 0, 1, cascade * (probe_history_ema ? 1 : frames_to_converge), probe_history_ema ? 1 : frames_to_converge);
 		RD::get_singleton()->texture_clear(lightprobe_moving_average, Color(0, 0, 0, 0), 0, 1, cascade, 1);
+		RD::get_singleton()->texture_clear(lightprobe_correction_sum, Color(0, 0, 0, 0), 0, 1, cascade, 1);
+		RD::get_singleton()->texture_clear(lightprobe_correction, Color(0, 0, 0, 0), 0, 1, cascade, 1);
 		RD::get_singleton()->texture_clear(lightprobe_specular_data, Color(0, 0, 0, 0), 0, 1, cascade, 1);
 		RD::get_singleton()->texture_clear(lightprobe_diffuse_data, Color(0, 0, 0, 0), 0, 1, cascade, 1);
 		RD::get_singleton()->texture_clear(lightprobe_process_frame, Color(0, 0, 0, 0), 0, 1, cascade, 1);
@@ -937,6 +946,8 @@ void GI::HDDAGI::render_region(Ref<RenderSceneBuffersRD> p_render_buffers, int p
 					RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, lightprobe_hit_cache_data),
 					RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, lightprobe_moving_average_history),
 					RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 6, lightprobe_moving_average),
+					RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 9, lightprobe_correction_sum),
+					RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 10, lightprobe_correction),
 					RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 7, get_lightprobe_occlusion_textures()),
 					RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 8, RendererRD::MaterialStorage::get_singleton()->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED)));
 
@@ -1242,6 +1253,8 @@ GI::HDDAGI::~HDDAGI() {
 		lightprobe_hit_cache_data,
 		lightprobe_hit_cache_version_data,
 		lightprobe_moving_average,
+		lightprobe_correction_sum,
+		lightprobe_correction,
 		lightprobe_moving_average_history,
 		lightprobe_neighbour_visibility_map,
 		lightprobe_geometry_proximity_map,
@@ -1582,7 +1595,9 @@ void GI::HDDAGI::update_probes(RID p_env, RID p_camera_attributes, SkyRD::Sky *p
 		RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 14, lightprobe_process_frame),
 		RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 15, lightprobe_geometry_proximity_map),
 		RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 16, lightprobe_camera_visibility_map),
-		RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 17, gi->hddagi_shader.integrate_lookup_buffer)
+		RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 17, gi->hddagi_shader.integrate_lookup_buffer),
+		RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 19, lightprobe_correction_sum),
+		RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 20, lightprobe_correction)
 	};
 	RID integrate_uniform_set = UniformSetCacheRD::get_singleton()->get_cache_vec(gi->hddagi_shader.integrate_shader_version[HDDAGIShader::INTEGRATE_MODE_PROCESS], 0, integrate_uniforms);
 

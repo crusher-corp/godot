@@ -196,6 +196,8 @@ layout(rgba16f, set = 0, binding = 3) uniform restrict image2DArray lightprobe_a
 layout(r32ui, set = 0, binding = 4) uniform restrict uimage2DArray ray_hit_cache;
 layout(r32ui, set = 0, binding = 5) uniform restrict uimage2DArray lightprobe_moving_average_history;
 layout(r32ui, set = 0, binding = 6) uniform restrict uimage2DArray lightprobe_moving_average;
+layout(rgba32f, set = 0, binding = 9) uniform restrict writeonly image2DArray lightprobe_correction_sum;
+layout(rgba16f, set = 0, binding = 10) uniform restrict writeonly image2DArray lightprobe_correction;
 
 layout(set = 0, binding = 7) uniform texture3D occlusion[2];
 layout(set = 0, binding = 8) uniform sampler linear_sampler;
@@ -1162,6 +1164,9 @@ void main() {
 			imageStore(lightprobe_moving_average_history, history_pos, uvec4(specular_rgbe));
 		}
 	}
+
+	imageStore(lightprobe_correction_sum, ivec3(probe_tex_pos, params.cascade), vec4(0.0));
+	imageStore(lightprobe_correction, ivec3(probe_tex_pos, params.cascade), vec4(0.0));
 
 	if (params.history_mode == 0u) {
 		uvec3 moving_average = rgbe_decode_fp(specular_rgbe, FP_BITS);
