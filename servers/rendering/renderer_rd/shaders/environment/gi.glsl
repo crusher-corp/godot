@@ -289,11 +289,42 @@ vec3 vogel_hemisphere(int i, int n, float f) {
 #define HDDAGI_TRACE_REFLECTION
 #include "hddagi_trace_inc.glsl"
 
+// In cells of the cascade that is read.
+const float SOLID_LEAVE_STEP = 0.5;
+const int SOLID_LEAVE_STEPS = 8;
+
+bool hddagi_cell_solid(ivec3 cell, int cascade) {
+	ivec3 grid_size = ivec3(hddagi.grid_size);
+	if (any(lessThan(cell, ivec3(0))) || any(greaterThanEqual(cell, grid_size))) {
+		return false;
+	}
+	ivec3 region = (hddagi.cascades[cascade].region_world_offset + (cell >> 3)) & (grid_size / REGION_SIZE - 1);
+	region.y += grid_size.y / REGION_SIZE * cascade;
+	uint blocks = imageLoad(voxel_region_cascades, region).r;
+	ivec3 block_local = (cell & 7) >> 2;
+	if ((blocks & (1u << uint(block_local.z * 4 + block_local.y * 2 + block_local.x))) == 0u) {
+		return false;
+	}
+	uvec2 block = imageLoad(voxel_cascades, (region << 1) + block_local).rg;
+	ivec3 voxel = cell & 3;
+	uint index = uint(voxel.z * 16 + voxel.y * 4 + voxel.x);
+	return ((index < 32u ? block.x : block.y) & (1u << (index & 31u))) != 0u;
+}
+
 void sdfvoxel_gi_process(int cascade, vec3 cascade_pos, vec3 cam_pos, vec3 cam_normal, vec3 cam_specular_normal, float roughness, bool dynamic_object, out vec3 diffuse_light, out vec3 specular_light) {
 	vec3 posf = cascade_pos;
 
 	if (!dynamic_object) {
 		posf += cam_normal * hddagi.normal_bias;
+	}
+
+	// Small things lie inside the solid cell of the floor or roof they touch, where the nearest probes are
+	// on its far side and may see the sky. The way to the camera is free, so leave the solid cell that way.
+	float to_camera = length(cam_pos) * hddagi.cascades[cascade].to_cell;
+	vec3 leave_step = -cam_pos * hddagi.cascades[cascade].to_cell * (SOLID_LEAVE_STEP / max(to_camera, 1e-6));
+	int leave_steps = min(SOLID_LEAVE_STEPS, int(to_camera / SOLID_LEAVE_STEP));
+	for (int i = 0; i < leave_steps && hddagi_cell_solid(ivec3(posf), cascade); i++) {
+		posf += leave_step;
 	}
 
 	ivec3 posi = ivec3(posf);
