@@ -468,10 +468,16 @@ void AudioServer::_mix_step_for_channel(AudioFrame *p_out_buf, AudioFrame *p_sou
 		ERR_FAIL_NULL(p_processor_l);
 		ERR_FAIL_NULL(p_processor_r);
 
-		bool is_just_started = p_vol_start.left == 0 && p_vol_start.right == 0;
+		// A new voice starts at its full volume, so the volume alone does not tell it from a running one.
+		bool is_just_started = !p_processor_l->has_filter() || (p_vol_start.left == 0 && p_vol_start.right == 0);
 		p_processor_l->set_filter(&filter, /* clear_history= */ is_just_started);
-		p_processor_l->update_coeffs(buffer_size);
 		p_processor_r->set_filter(&filter, /* clear_history= */ is_just_started);
+		if (is_just_started) {
+			// A new voice has no earlier coefficients: interpolating from zero would mute its attack.
+			p_processor_l->update_coeffs();
+			p_processor_r->update_coeffs();
+		}
+		p_processor_l->update_coeffs(buffer_size);
 		p_processor_r->update_coeffs(buffer_size);
 
 		for (unsigned int frame_idx = 0; frame_idx < buffer_size; frame_idx++) {

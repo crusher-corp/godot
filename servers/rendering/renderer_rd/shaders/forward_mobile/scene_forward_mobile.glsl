@@ -1487,6 +1487,9 @@ void main() {
 	vec3 vertex_ddx = dFdx(vertex);
 	vec3 vertex_ddy = dFdy(vertex);
 
+	hvec3 undecaled_albedo = albedo;
+	hvec3 undecaled_emission = emission;
+
 	uint decal_count = sc_decals(8);
 	uvec2 decal_indices = instances.data[draw_call.instance_index].decals;
 	for (uint i = 0; i < decal_count; i++) {
@@ -1558,6 +1561,10 @@ void main() {
 				emission += hvec3(textureLod(sampler2D(decal_atlas_srgb, decal_sampler), uv_local.xz * decals.data[decal_index].emission_rect.zw + decals.data[decal_index].emission_rect.xy, 0.0).xyz * decals.data[decal_index].modulate.rgb * decals.data[decal_index].emission_energy * fade);
 			}
 		}
+	}
+
+	if (albedo != undecaled_albedo) {
+		emission += hvec3(decal_emission_change(vec3(undecaled_emission), vec3(undecaled_albedo), vec3(albedo)));
 	}
 #endif //!MODE_RENDER_DEPTH
 
