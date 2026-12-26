@@ -1992,19 +1992,18 @@ BitField<RDD::TextureUsageBits> RenderingDeviceDriverD3D12::texture_get_usages_s
 	return supported;
 }
 
-bool RenderingDeviceDriverD3D12::texture_can_make_shared_with_format(TextureID p_texture, DataFormat p_format, bool &r_raw_reinterpretation) {
+bool RenderingDeviceDriverD3D12::texture_can_make_shared_with_format(DataFormat p_base_format, DataFormat p_format, bool &r_raw_reinterpretation) {
 	r_raw_reinterpretation = false;
 
 	if (format_capabilities.relaxed_casting_supported) {
 		// Relaxed casting is supported, there should be no need to check for format family compatibility.
 		return true;
 	} else {
-		TextureInfo *tex_info = (TextureInfo *)p_texture.id;
-		if (tex_info->format == DATA_FORMAT_R16_UINT && p_format == DATA_FORMAT_R4G4B4A4_UNORM_PACK16) {
+		if (p_base_format == DATA_FORMAT_R16_UINT && p_format == DATA_FORMAT_R4G4B4A4_UNORM_PACK16) {
 			// Specific cases that require buffer reinterpretation.
 			r_raw_reinterpretation = true;
 			return false;
-		} else if (RD_TO_D3D12_FORMAT[tex_info->format].family != RD_TO_D3D12_FORMAT[p_format].family) {
+		} else if (RD_TO_D3D12_FORMAT[p_base_format].family != RD_TO_D3D12_FORMAT[p_format].family) {
 			// Format family is different but copying resources directly is possible.
 			return false;
 		} else {
