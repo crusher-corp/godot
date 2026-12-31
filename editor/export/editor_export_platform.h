@@ -176,7 +176,16 @@ private:
 	static Error _script_save_file(const Ref<EditorExportPreset> &p_preset, void *p_userdata, const SaveFileInfo &p_info, const Vector<uint8_t> &p_data);
 	static Error _script_add_shared_object(const Ref<EditorExportPreset> &p_preset, void *p_userdata, const SharedObject &p_so);
 
-	void _add_files_with_filter(Ref<DirAccess> &da, const Vector<String> &p_filters, HashSet<String> &r_list);
+	// A comma-separated list of file filters. Plain names are looked up at once, only patterns are matched one by one.
+	struct PathFilter {
+		HashSet<String> names; // In upper case, as filters ignore case.
+		Vector<String> patterns;
+
+		bool matches(const String &p_path) const;
+		explicit PathFilter(const String &p_filter);
+	};
+
+	void _add_files_with_filter(Ref<DirAccess> &da, const PathFilter &p_filter, HashSet<String> &r_list);
 	void _edit_filter_list(HashSet<String> &r_list, const String &p_filter, bool exclude);
 
 	struct FilteredCache {

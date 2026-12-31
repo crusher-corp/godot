@@ -735,18 +735,35 @@ void EditorExportPlatform::_export_find_dependencies(const String &p_path, HashS
 	}
 }
 
-static bool _matches_any_filter(const String &p_path, const Vector<String> &p_filters) {
+EditorExportPlatform::PathFilter::PathFilter(const String &p_filter) {
+	for (const String &part : p_filter.split(",")) {
+		const String filter = part.strip_edges();
+		if (filter.is_empty()) {
+			continue;
+		}
+		if (filter.contains_char('*') || filter.contains_char('?')) {
+			patterns.push_back(filter);
+		} else {
+			names.insert(filter.to_upper());
+		}
+	}
+}
+
+bool EditorExportPlatform::PathFilter::matches(const String &p_path) const {
 	// Test also against path without res:// so that filters like `file.txt` can work.
 	const String path_no_prefix = p_path.replace("res://", "");
-	for (const String &filter : p_filters) {
-		if (p_path.matchn(filter) || path_no_prefix.matchn(filter)) {
+	if (!names.is_empty() && (names.has(p_path.to_upper()) || names.has(path_no_prefix.to_upper()))) {
+		return true;
+	}
+	for (const String &pattern : patterns) {
+		if (p_path.matchn(pattern) || path_no_prefix.matchn(pattern)) {
 			return true;
 		}
 	}
 	return false;
 }
 
-void EditorExportPlatform::_add_files_with_filter(Ref<DirAccess> &da, const Vector<String> &p_filters, HashSet<String> &r_list) {
+void EditorExportPlatform::_add_files_with_filter(Ref<DirAccess> &da, const PathFilter &p_filter, HashSet<String> &r_list) {
 	da->list_dir_begin();
 	String cur_dir = da->get_current_dir().replace_char('\\', '/');
 	if (!cur_dir.ends_with("/")) {
@@ -760,7 +777,7 @@ void EditorExportPlatform::_add_files_with_filter(Ref<DirAccess> &da, const Vect
 			dirs.push_back(f);
 		} else {
 			String fullpath = cur_dir + f;
-			if (_matches_any_filter(fullpath, p_filters)) {
+			if (p_filter.matches(fullpath)) {
 				r_list.insert(fullpath);
 			}
 		}
@@ -780,7 +797,7 @@ void EditorExportPlatform::_add_files_with_filter(Ref<DirAccess> &da, const Vect
 		}
 
 		da->change_dir(dir);
-		_add_files_with_filter(da, p_filters, r_list);
+		_add_files_with_filter(da, p_filter, r_list);
 		da->change_dir("..");
 	}
 }
@@ -789,21 +806,13 @@ void EditorExportPlatform::_edit_filter_list(HashSet<String> &r_list, const Stri
 	if (p_filter.is_empty()) {
 		return;
 	}
-	Vector<String> split = p_filter.split(",");
-	Vector<String> filters;
-	for (int i = 0; i < split.size(); i++) {
-		String f = split[i].strip_edges();
-		if (f.is_empty()) {
-			continue;
-		}
-		filters.push_back(f);
-	}
+	const PathFilter filter(p_filter);
 
 	if (exclude) {
 		// Only the files in the list can be removed from it, which are far fewer than the files of the project.
 		LocalVector<String> excluded;
 		for (const String &path : r_list) {
-			if (_matches_any_filter(path, filters)) {
+			if (filter.matches(path)) {
 				excluded.push_back(path);
 			}
 		}
@@ -815,7 +824,7 @@ void EditorExportPlatform::_edit_filter_list(HashSet<String> &r_list, const Stri
 
 	Ref<DirAccess> da = DirAccess::create(DirAccess::ACCESS_RESOURCES);
 	ERR_FAIL_COND(da.is_null());
-	_add_files_with_filter(da, filters, r_list);
+	_add_files_with_filter(da, filter, r_list);
 }
 
 HashSet<String> EditorExportPlatform::get_features(const Ref<EditorExportPreset> &p_preset, bool p_debug) const {
@@ -1408,11 +1417,8 @@ Error EditorExportPlatform::export_project_files(const Ref<EditorExportPreset> &
 		}
 	}
 
-	//add native icons to non-resource include list
-	_edit_filter_list(paths, String("*.icns"), false);
-	_edit_filter_list(paths, String("*.ico"), false);
-
-	_edit_filter_list(paths, p_preset->get_include_filter(), false);
+	// Add native icons to non-resource include list. All in one filter, as each one walks the whole project.
+	_edit_filter_list(paths, "*.icns,*.ico," + p_preset->get_include_filter(), false);
 	_edit_filter_list(paths, p_preset->get_exclude_filter(), true);
 
 	// Ignore import files, since these are automatically added to the jar later with the resources
