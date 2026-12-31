@@ -18,6 +18,7 @@ make the difference:
   files from then on, so that a change to one file compiles one file. The same goes for the bundles
   that use an edited header or shader, if they are few.
 - With clang, the headers that most files use are compiled once and then loaded ("PRECOMPILED_HEADERS").
+  Files are bundled by which of these they read, so that a change to one of them reaches few others.
 - With clang, compile_changed_code.py stops halfway when a changed header did not change the code of a
   file.
 - The editor is built without optimizations in the files that run once or wait for the user ("COLD").
@@ -76,6 +77,8 @@ ALONE = {
     # Have other values for the same macros (BUS_OBJECT_NAME).
     "platform/linuxbsd/freedesktop_portal_desktop.cpp",
     "platform/linuxbsd/freedesktop_screensaver.cpp",
+    # Has the code of the test library, which is left out when another file includes the library first.
+    "tests/test_macros.cpp",
     # Uses a macro of Windows (FAILED) that the engine takes away.
     "platform/windows/winrt_utils.cpp",
     "servers/movie_writer/movie_writer.cpp",
@@ -118,22 +121,20 @@ MIN_PRECOMPILED_USERS = 12
 # Windows and tools of the editor wait for the user, they work as well without optimizations. Imports and
 # exports do not.
 COLD = re.compile(r"editor/(?!import/|export/|file_system/)|modules/.*/editor/|scene/debugger/")
-# Headers that most files of a part of the engine read, compiled once for all of them. The first part whose
-# pattern fits is taken. Each part has the headers of the parts after it, and a change in one of them builds
-# the whole part again, so only headers that nearly all of its files read belong here.
+# Headers that most files of a part of the engine read, compiled once for all of them. A file belongs to the
+# first part whose first header it reads, also through other headers, or else to the last part. Only files of
+# the same part share a bundle. The list has more headers that nearly all files of the part read. Each part has
+# the headers of the parts after it too, and a change in one of them builds the whole part again.
 PRECOMPILED_HEADERS = [
     (
-        re.compile(r"editor/|modules/.*/editor/"),
-        ["editor/editor_node.h", "scene/3d/node_3d.h", "scene/gui/box_container.h", "scene/resources/theme.h"],
+        "editor/editor_node.h",
+        ["scene/3d/node_3d.h", "scene/gui/box_container.h", "scene/resources/theme.h"],
     ),
+    ("scene/gui/control.h", []),
+    ("scene/main/node.h", ["scene/resources/texture.h"]),
     (
-        re.compile(r"scene/"),
-        ["scene/gui/control.h", "scene/resources/texture.h", "servers/rendering/rendering_server.h"],
-    ),
-    (
-        re.compile(r""),
+        "core/config/engine.h",
         [
-            "core/config/engine.h",
             "core/config/project_settings.h",
             "core/io/file_access.h",
             "core/io/image.h",
@@ -155,6 +156,9 @@ DROPPED = {"SCONS_DAEMON", "EXIT_SCONS_DAEMON", "REGENERATE", "CMD"}
 LLVM = Path(__file__).resolve().parents[3] / ".llvm"
 ALLOCATOR = LLVM / "lib/libmimalloc.so.3"
 BUNDLE_SOURCES = Path("bin/ninja/sources")
+# What each file includes, to not read them all for every build.
+INCLUDES = Path("bin/ninja/includes.json")
+INCLUDE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*"([^"]+)"', re.MULTILINE)
 JOBS = os.environ.get("JOBS") or str((os.cpu_count() or 4) * 3 // 4)
 VERSION_HASH = Path("core/version_hash.gen.cpp")
 
@@ -345,7 +349,49 @@ def without_optimizations(steps):
     return changed, cold
 
 
-def make_bundles(directory, steps):
+def find_parts(sources):
+    """Returns the part of PRECOMPILED_HEADERS that each file belongs to, by its number."""
+    last = read_json(INCLUDES, {})
+    includes = {}
+    users = defaultdict(list)
+    waiting = list(sources)
+    while waiting:
+        name = waiting.pop()
+        if name in includes:
+            continue
+        info = stamp(name)
+        if info and last.get(name, [None])[0] == info:
+            includes[name] = last[name]
+        else:
+            includes[name] = [info, INCLUDE.findall(Path(name).read_text(errors="replace")) if info else []]
+        for found in includes[name][1]:
+            # Next to the file, or from the main directory. A name that is not there has no users to look for.
+            for header in {found, os.path.normpath(os.path.join(os.path.dirname(name), found))}:
+                users[header].append(name)
+                waiting.append(header)
+    if includes != last:
+        INCLUDES.write_text(json.dumps(includes))
+
+    def readers(header):
+        found = set()
+        waiting = [header]
+        while waiting:
+            new = [name for name in users[waiting.pop()] if name not in found]
+            found.update(new)
+            waiting += new
+        return found
+
+    last_part = len(PRECOMPILED_HEADERS) - 1
+    parts = dict.fromkeys(sources, last_part)
+    for part in reversed(range(last_part)):
+        header = PRECOMPILED_HEADERS[part][0]
+        # Includes for the editor are also seen in the other builds, which do not have its headers.
+        if header.replace(".h", ".cpp") in parts:
+            parts.update(dict.fromkeys(readers(header).intersection(sources), part))
+    return parts
+
+
+def make_bundles(directory, steps, parts):
     """Returns the files of each bundle by the name of its object, and the build step of each file."""
     users = {
         name: outputs[0] for rule, outputs, inputs, _ in steps if rule.startswith(("AR", "LINK")) for name in inputs
@@ -362,7 +408,7 @@ def make_bundles(directory, steps):
         compiled[source] = (output, text)
         flags = "".join(text.replace(output, "").replace(source, "").split("$\n"))
         # Only the engine's own files get the precompiled headers, so a bundle never has both kinds.
-        alike[users.get(output), bool(library), re.sub(" +", " ", flags)].append(source)
+        alike[users.get(output), bool(library), parts.get(source), re.sub(" +", " ", flags)].append(source)
 
     sizes = {name: os.path.getsize(name) for name in compiled}
     bundles = {}
@@ -378,6 +424,11 @@ def bundles_using(ninja_file, bundles, headers):
     """The bundles that included one of the headers the last time they were built."""
     found = []
     output = ""
+    # Files left from an older choice of bundles may have the name of a new one.
+    text = ninja_file.read_text()
+    bundles = [output for output in bundles if f"{output}:" in text]
+    if not bundles:
+        return []
     for line in run("ninja", "-f", str(ninja_file), "-t", "deps", *bundles).splitlines():
         if not line.startswith(" "):
             output = line.split(":", 1)[0]
@@ -409,7 +460,7 @@ def split_edited_bundles(directory, ninja_file, bundles, edited):
     return {output: files for output, files in bundles.items() if not any(name in loose for name in files)}
 
 
-def use_precompiled_headers(texts, bundles):
+def use_precompiled_headers(texts, bundles, parts):
     """
     Returns the build steps with the common headers read from compiled files. Every way to optimize needs its
     own. The defines of single modules do not matter, as none of the headers looks at them.
@@ -420,11 +471,10 @@ def use_precompiled_headers(texts, bundles):
         if not found or "clang++" not in text or ".gen." in found[2]:
             continue
         source = bundles.get(found[1], [found[2]])[0]
-        if source.startswith("thirdparty/"):
+        if source not in parts:
             continue
-        part = next(i for i, (pattern, _) in enumerate(PRECOMPILED_HEADERS) if pattern.match(source))
         flags = " ".join(re.findall(r'"(-(?:O|g|flto|std=)[^"]*)"', text))
-        users[part, flags].append((i, found[1], found[2]))
+        users[parts[source], flags].append((i, found[1], found[2]))
 
     texts = list(texts)
     # The define turns off a check that a file does not include too much. Bundles turn it off too. The rest
@@ -438,7 +488,8 @@ def use_precompiled_headers(texts, bundles):
     for (part, _), group in users.items():
         if len(group) < MIN_PRECOMPILED_USERS:
             continue
-        names = [name for _, names in reversed(PRECOMPILED_HEADERS[part:]) for name in names]
+        lists = [[needed, *others] for needed, others in reversed(PRECOMPILED_HEADERS[part:])]
+        names = list(dict.fromkeys(name for names in lists for name in names))
         content = "".join(f'#include "{name}"\n' for name in names)
         header = f"{BUNDLE_SOURCES}/precompiled_{zlib.crc32(content.encode()):08x}.h"
         write_if_changed(Path(header), content)
@@ -459,7 +510,7 @@ def use_precompiled_headers(texts, bundles):
     return texts
 
 
-def make_ninja_file(directory, steps, bundles, compiled, cold, launcher):
+def make_ninja_file(directory, steps, bundles, compiled, cold, parts, launcher):
     # What takes the place of the object of each file in a bundle: the first one becomes the bundle.
     replaced = {}
     bundled = set()
@@ -506,7 +557,7 @@ def make_ninja_file(directory, steps, bundles, compiled, cold, launcher):
     return re.sub(
         r"^  env = (?:.*\$\n)*.*\n",
         "",
-        "".join(use_precompiled_headers(out + bundle_steps, bundles)),
+        "".join(use_precompiled_headers(out + bundle_steps, bundles, parts)),
         flags=re.MULTILINE,
     )
 
@@ -574,12 +625,13 @@ def main():
     cold = set()
     if "target=editor" in options and "lto=none" in options:
         steps, cold = without_optimizations(steps)
-    bundles, compiled = make_bundles(directory, steps)
+    sources = [inputs[0] for rule, _, inputs, _ in steps if rule.startswith("CXX")]
+    parts = find_parts([name for name in sources if name.endswith(".cpp") and not name.startswith("thirdparty/")])
+    bundles, compiled = make_bundles(directory, steps, parts)
     edited = git_files("diff", "--name-only", "HEAD") | untracked | set(generated)
     whole = split_edited_bundles(directory, ninja_file, bundles, edited)
-    write_if_changed(
-        ninja_file, make_ninja_file(directory, steps, whole, compiled, cold, f"{ccache} " if ccache else "")
-    )
+    launcher = f"{ccache} " if ccache else ""
+    write_if_changed(ninja_file, make_ninja_file(directory, steps, whole, compiled, cold, parts, launcher))
 
     if ALLOCATOR.exists():
         os.environ["LD_PRELOAD"] = " ".join(filter(None, [str(ALLOCATOR), os.environ.get("LD_PRELOAD")]))
