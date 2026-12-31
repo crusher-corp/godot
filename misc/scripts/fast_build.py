@@ -145,6 +145,8 @@ PRECOMPILED_HEADERS = [
         ],
     ),
 ]
+# The words in a build step that can be there for a single file: defines, paths to headers, and other inputs.
+OWN_WORDS = re.compile(r'"-[DI](?:[^"\\]|\\.)*"|(?<=\s)thirdparty/\S+\.h(?=\s)')
 MADE_BY_SCONS = {"TEMPLATE", "GENERATED_CMD"}
 # The daemon that makes one file at a time, and the ninja file making itself again.
 DROPPED = {"SCONS_DAEMON", "EXIT_SCONS_DAEMON", "REGENERATE", "CMD"}
@@ -441,9 +443,10 @@ def use_precompiled_headers(texts, bundles):
         header = f"{BUNDLE_SOURCES}/precompiled_{zlib.crc32(content.encode()):08x}.h"
         write_if_changed(Path(header), content)
         first, output, source = group[0]
-        # Defines that only some of the files have would change the name with the order of the files.
-        shared = set.intersection(*(set(re.findall(r'"-D[^"]*"', texts[i])) for i, _, _ in group))
-        step = re.sub(r'"-D[^"]*" ?', lambda found: found[0] if found[0].strip() in shared else "", texts[first])
+        # Defines, paths and inputs that only some of the files have would change the name with the order of the
+        # files, and everything would be built again after an edit that splits a bundle.
+        shared = set.intersection(*(set(OWN_WORDS.findall(texts[i])) for i, _, _ in group))
+        step = OWN_WORDS.sub(lambda found: found[0] if found[0] in shared else "", texts[first])
         header_options = f'{options} "-x" "c++-header" "-fpch-instantiate-templates" "-Xclang" "-fno-pch-timestamp"'
         step = step.replace('"-c"', f'{header_options} "-Xclang" "-relocatable-pch"', 1).replace(source, header)
         # The name depends on all that goes in, for ccache to know the file in another build or worktree.
