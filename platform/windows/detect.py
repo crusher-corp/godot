@@ -637,6 +637,19 @@ def get_is_ar_thin_supported(env):
 WINPATHSEP_RE = re.compile(r"\\([^\"'\\]|$)")
 
 
+def thin_library_emitter(target, source, env):
+    """Make a program depend on the objects in its libraries, too.
+
+    A thin archive only holds the names and sizes of its objects, so it stays the same when an object
+    changes but keeps its size, and SCons would not link again.
+    """
+    for library in env.Flatten(env.get("LIBS", [])):
+        # System libraries are plain names, only the ones built here have sources.
+        if hasattr(library, "has_builder") and library.has_builder():
+            env.Depends(target, library.sources)
+    return target, source
+
+
 def tempfile_arg_esc_func(arg):
     from SCons.Subst import quote_spaces
 
@@ -812,6 +825,10 @@ def configure_mingw(env: "SConsEnvironment"):
 
     if get_is_ar_thin_supported(env):
         env.Append(ARFLAGS=["--thin"])
+        # Ninja goes by file times and links again without help.
+        if not env["ninja"]:
+            env.Append(PROGEMITTER=[thin_library_emitter])
+            env.Append(SHLIBEMITTER=[thin_library_emitter])
 
     env.Append(CPPDEFINES=["WINDOWS_ENABLED", "WASAPI_ENABLED", "WINMIDI_ENABLED"])
     env.Append(
