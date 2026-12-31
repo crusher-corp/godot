@@ -81,6 +81,9 @@ public:
 
 	virtual Error rename(String p_path, String p_new_path) override;
 	virtual Error remove(String p_path) override;
+#ifdef __linux__
+	virtual Error copy(const String &p_from, const String &p_to, int p_chmod_flags = -1) override;
+#endif
 
 	virtual bool is_link(String p_file) override;
 	virtual String read_link(String p_file) override;

@@ -108,3 +108,7 @@ Variant EditorSceneFormatImporterGLTF::get_option_visibility(const String &p_pat
 		const String &p_option, const HashMap<StringName, Variant> &p_options) {
 	return true;
 }
+
+bool EditorSceneFormatImporterGLTF::can_import_threaded() const {
+	return !GLTFDocument::has_custom_gltf_document_extension();
+}

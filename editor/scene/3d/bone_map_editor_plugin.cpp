@@ -33,9 +33,6 @@
 #include "core/object/callable_mp.h"
 #include "core/object/class_db.h"
 #include "core/string/regex.h"
-#include "editor/import/3d/post_import_plugin_skeleton_renamer.h"
-#include "editor/import/3d/post_import_plugin_skeleton_rest_fixer.h"
-#include "editor/import/3d/post_import_plugin_skeleton_track_organizer.h"
 #include "editor/import/3d/scene_import_settings.h"
 #include "editor/settings/editor_settings.h"
 #include "editor/themes/editor_scale.h"
@@ -1465,16 +1462,4 @@ BoneMapEditorPlugin::BoneMapEditorPlugin() {
 	Ref<EditorInspectorPluginBoneMap> inspector_plugin;
 	inspector_plugin.instantiate();
 	add_inspector_plugin(inspector_plugin);
-
-	Ref<PostImportPluginSkeletonTrackOrganizer> post_import_plugin_track_organizer;
-	post_import_plugin_track_organizer.instantiate();
-	add_scene_post_import_plugin(post_import_plugin_track_organizer);
-
-	Ref<PostImportPluginSkeletonRenamer> post_import_plugin_renamer;
-	post_import_plugin_renamer.instantiate();
-	add_scene_post_import_plugin(post_import_plugin_renamer);
-
-	Ref<PostImportPluginSkeletonRestFixer> post_import_plugin_rest_fixer;
-	post_import_plugin_rest_fixer.instantiate();
-	add_scene_post_import_plugin(post_import_plugin_rest_fixer);
 }

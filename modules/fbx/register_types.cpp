@@ -44,7 +44,7 @@
 #include "core/config/project_settings.h"
 #include "editor/editor_node.h"
 
-static void _editor_init() {
+static void _register_importers() {
 	Ref<EditorSceneFormatImporterUFBX> import_fbx;
 	import_fbx.instantiate();
 	ResourceImporterScene::add_scene_importer(import_fbx);
@@ -82,7 +82,7 @@ void initialize_fbx_module(ModuleInitializationLevel p_level) {
 		GLOBAL_DEF_RST("filesystem/import/fbx2gltf/enabled.android", false);
 		GLOBAL_DEF_RST("filesystem/import/fbx2gltf/enabled.web", false);
 
-		EditorNode::add_init_callback(_editor_init);
+		EditorNode::add_importer_callback(_register_importers);
 	}
 #endif // TOOLS_ENABLED
 }

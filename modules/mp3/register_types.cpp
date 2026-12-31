@@ -43,11 +43,13 @@
 
 #include "modules/mp3/editor/audio_stream_mp3_editor_plugin.h"
 
-static void _editor_init() {
+static void _register_importers() {
 	Ref<ResourceImporterMP3> mp3_import;
 	mp3_import.instantiate();
 	ResourceFormatImporter::get_singleton()->add_importer(mp3_import);
+}
 
+static void _editor_init() {
 	Ref<EditorInspectorPluginAudioStreamMP3> plugin;
 	plugin.instantiate();
 	EditorInspector::add_inspector_plugin(plugin);
@@ -63,6 +65,7 @@ void initialize_mp3_module(ModuleInitializationLevel p_level) {
 	if (p_level == MODULE_INITIALIZATION_LEVEL_EDITOR) {
 		GDREGISTER_CLASS(ResourceImporterMP3);
 
+		EditorNode::add_importer_callback(_register_importers);
 		EditorNode::add_init_callback(_editor_init);
 	}
 #endif

@@ -68,6 +68,8 @@
 #include "scene/resources/texture.h"
 #include "servers/rendering/rendering_server.h"
 
+#include <string_view>
+
 class EditorExportSaveProxy {
 	HashSet<String> saved_paths;
 	EditorExportPlatform::SaveFileFunction save_func;
@@ -1230,6 +1232,7 @@ public:
 
 		bool cache_checked = false;
 		bool cached = false;
+		bool load_on_main_thread = false;
 		uint64_t source_modified_time = 0;
 		String source_md5;
 		Ref<Resource> resource;
@@ -1254,6 +1257,22 @@ private:
 	const bool convert_text_to_binary;
 	const uint64_t start_time;
 
+	// Classes of extensions may only support the main thread, so nothing that may create resources of such a class
+	// is loaded on another thread.
+	HashSet<StringName> extension_classes;
+
+	struct Links {
+		bool uses_extension_class = false;
+		bool has_script = false;
+		LocalVector<String> paths;
+	};
+	BinaryMutex links_mutex; // Protects the map, its values never change.
+	HashMap<String, Links> links;
+
+	BinaryMutex scripts_mutex; // Protects what follows.
+	bool scripts_checked = false;
+	bool scripts_use_extension_class = false; // At least one script preloads a resource that does.
+
 	// These are not WorkerThreadPool tasks, because ResourceLoader takes a task to be done with a load only when the
 	// whole task ends, and because loading waits for other tasks, like compiling shaders, which need the pool's threads.
 	LocalVector<Thread *> threads;
@@ -1267,6 +1286,142 @@ private:
 	uint32_t current = 0;
 	HashSet<String> replaced_extensions;
 	bool stopped = false;
+
+	static String _resolve_path(const String &p_path, const String &p_from) {
+		return p_path.is_relative_path() ? p_from.get_base_dir().path_join(p_path).simplify_path() : p_path;
+	}
+
+	bool _contains_extension_class(const std::string_view &p_text) const {
+		for (const StringName &name : extension_classes) {
+			const CharString utf8 = String(name).utf8();
+			if (p_text.find(std::string_view(utf8.get_data(), utf8.length())) != std::string_view::npos) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	// Adds the files that are preloaded by the scripts in a text file. Returns false if it can't be told which ones.
+	static bool _add_preloads(const std::string_view &p_text, const String &p_path, LocalVector<String> &r_paths) {
+		static constexpr std::string_view PRELOAD = "preload";
+		static constexpr std::string_view SPACES = " \t\r\n";
+		size_t pos = 0;
+		while ((pos = p_text.find(PRELOAD, pos)) != std::string_view::npos) {
+			pos = p_text.find_first_not_of(SPACES, pos + PRELOAD.size());
+			if (pos == std::string_view::npos || p_text[pos] != '(') {
+				continue;
+			}
+			pos = p_text.find_first_not_of(SPACES, pos + 1);
+			if (pos != std::string_view::npos && p_text[pos] == '\\') {
+				pos++; // Quotes are escaped in scripts inside of scenes.
+			}
+			if (pos >= p_text.size() || (p_text[pos] != '"' && p_text[pos] != '\'')) {
+				return false;
+			}
+			const size_t end = p_text.find_first_of("\"'\\\n", pos + 1);
+			if (end == std::string_view::npos) {
+				return false;
+			}
+			r_paths.push_back(_resolve_path(String::utf8(p_text.data() + pos + 1, end - pos - 1), p_path));
+			pos = end;
+		}
+		return true;
+	}
+
+	const Links &_get_links(const String &p_path) {
+		{
+			MutexLock lock(links_mutex);
+			if (const Links *known = links.getptr(p_path)) {
+				return *known;
+			}
+		}
+
+		Links found;
+		const bool is_script = p_path.has_extension("gd");
+		if (is_script || p_path.has_extension("tscn") || p_path.has_extension("tres")) {
+			const Vector<uint8_t> data = FileAccess::get_file_as_bytes(p_path);
+			const std::string_view text((const char *)data.ptr(), data.size());
+			found.has_script = is_script || text.find("GDScript") != std::string_view::npos;
+			found.uses_extension_class = (!is_script && _contains_extension_class(text)) || (found.has_script && !_add_preloads(text, p_path, found.paths));
+		} else {
+			HashSet<StringName> classes;
+			ResourceLoader::get_classes_used(p_path, &classes);
+			for (const StringName &name : classes) {
+				found.uses_extension_class = found.uses_extension_class || extension_classes.has(name);
+				found.has_script = found.has_script || name == SNAME("GDScript");
+			}
+		}
+		if (!is_script) {
+			List<String> dependencies;
+			ResourceLoader::get_dependencies(p_path, &dependencies);
+			for (const String &dependency : dependencies) {
+				// Either a path, or an UID, a type and a path.
+				const int parts = dependency.get_slice_count("::");
+				found.paths.push_back(_resolve_path(dependency.get_slice("::", parts > 2 ? 2 : 0), p_path));
+			}
+		}
+
+		MutexLock lock(links_mutex);
+		return links.has(p_path) ? links[p_path] : links.insert(p_path, found)->value;
+	}
+
+	// Whether any of the files, or any they depend on, uses a class of an extension. Does not follow scripts.
+	bool _uses_extension_class(const LocalVector<String> &p_paths, bool &r_has_script) {
+		HashSet<String> visited;
+		LocalVector<String> to_visit(p_paths);
+		while (!to_visit.is_empty()) {
+			String path = to_visit[to_visit.size() - 1];
+			to_visit.resize(to_visit.size() - 1);
+			if (path.begins_with("uid://")) {
+				path = ResourceUID::ensure_path_nocheck(path);
+			}
+			if (path.has_extension("gd")) {
+				r_has_script = true;
+				continue;
+			}
+			if (path.is_empty() || visited.has(path)) {
+				continue;
+			}
+			visited.insert(path);
+
+			const Links &file = _get_links(path);
+			if (file.uses_extension_class) {
+				return true;
+			}
+			r_has_script = r_has_script || file.has_script;
+			for (const String &link : file.paths) {
+				to_visit.push_back(link);
+			}
+		}
+		return false;
+	}
+
+	// Compiling a script also compiles the scripts it names, so either all scripts can be compiled on any thread, or none.
+	bool _do_scripts_use_extension_class() {
+		MutexLock lock(scripts_mutex);
+		if (!scripts_checked) {
+			scripts_checked = true;
+			for (const String &path : paths) {
+				if (path.has_extension("gd")) {
+					const Links &script = _get_links(path);
+					bool has_script = false;
+					if (script.uses_extension_class || _uses_extension_class(script.paths, has_script)) {
+						scripts_use_extension_class = true;
+						break;
+					}
+				}
+			}
+		}
+		return scripts_use_extension_class;
+	}
+
+	bool _needs_main_thread(const String &p_path) {
+		if (extension_classes.is_empty()) {
+			return false;
+		}
+		bool has_script = false;
+		return _uses_extension_class({ p_path }, has_script) || (has_script && _do_scripts_use_extension_class());
+	}
 
 	void _probe(Job &r_job) const {
 		const String import_path = r_job.path + ".import";
@@ -1312,6 +1467,10 @@ private:
 			r_job.cached = _is_export_cached(r_job.in_cache ? &r_job.cache_entry : nullptr, r_job.path, r_job.source_modified_time, r_job.source_md5);
 			r_job.cache_checked = true;
 			if (!r_job.cached) {
+				if (_needs_main_thread(r_job.path)) {
+					r_job.load_on_main_thread = true;
+					return;
+				}
 				r_job.resource = ResourceLoader::load(r_job.path, r_job.type == "PackedScene" ? "PackedScene" : "", ResourceFormatLoader::CACHE_MODE_IGNORE);
 				return;
 			}
@@ -1446,6 +1605,7 @@ public:
 		if (!import_unchanged || !_is_unchanged(job.path, job.modified_time)) {
 			_probe(job);
 			job.cache_checked = false;
+			job.load_on_main_thread = false;
 			job.resource = Ref<Resource>();
 		}
 		return job;
@@ -1480,6 +1640,15 @@ public:
 			paths(p_paths), features(p_features), export_cache(p_export_cache), customize(p_customize), convert_text_to_binary(p_convert_text_to_binary), start_time(OS::get_singleton()->get_unix_time()) {
 		jobs.resize_initialized(paths.size());
 #ifdef THREADS_ENABLED
+		LocalVector<StringName> resource_classes;
+		ClassDB::get_inheriters_from_class(SNAME("Resource"), resource_classes);
+		for (const StringName &name : resource_classes) {
+			const ClassDB::APIType api = ClassDB::get_api_type(name);
+			if (api == ClassDB::API_EXTENSION || api == ClassDB::API_EDITOR_EXTENSION) {
+				extension_classes.insert(name);
+			}
+		}
+
 		// Half of the processors, as the main thread, storing files and compiling shaders need some too.
 		threads.resize(OS::get_singleton()->get_processor_count() / 2);
 		for (Thread *&thread : threads) {
@@ -1548,7 +1717,7 @@ String EditorExportPlatform::_export_customize(const String &p_path, LocalVector
 
 	if (type == "PackedScene") { // Its a scene.
 		Ref<PackedScene> ps;
-		if (job) {
+		if (job && !job->load_on_main_thread) {
 			ps = job->resource;
 		} else {
 			ps = ResourceLoader::load(p_path, "PackedScene", ResourceFormatLoader::CACHE_MODE_IGNORE);
@@ -1584,9 +1753,10 @@ String EditorExportPlatform::_export_customize(const String &p_path, LocalVector
 			ERR_FAIL_COND_V_MSG(err != OK, p_path, "Unable to save export scene file to: " + save_path);
 		}
 
-		node->queue_free();
+		// Not queued, exports without the editor interface have no frame that would free it.
+		memdelete(node);
 	} else {
-		Ref<Resource> res = job ? job->resource : ResourceLoader::load(p_path, "", ResourceFormatLoader::CACHE_MODE_IGNORE);
+		Ref<Resource> res = job && !job->load_on_main_thread ? job->resource : ResourceLoader::load(p_path, "", ResourceFormatLoader::CACHE_MODE_IGNORE);
 		ERR_FAIL_COND_V(res.is_null(), p_path);
 
 		if (!customize_resources_plugins.is_empty()) {

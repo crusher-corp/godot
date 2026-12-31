@@ -121,11 +121,13 @@ public:
 	virtual String get_name() const override { return "GDScript"; }
 };
 
-static void _editor_init() {
+static void _register_export_plugins() {
 	Ref<GDScriptExportPlugin> gd_export;
 	gd_export.instantiate();
 	EditorExport::get_singleton()->add_export_plugin(gd_export);
+}
 
+static void _editor_init() {
 #ifdef TOOLS_ENABLED
 	Ref<GDScriptSyntaxHighlighter> gdscript_syntax_highlighter;
 	gdscript_syntax_highlighter.instantiate();
@@ -156,6 +158,7 @@ void initialize_gdscript_module(ModuleInitializationLevel p_level) {
 
 #ifdef TOOLS_ENABLED
 	if (p_level == MODULE_INITIALIZATION_LEVEL_EDITOR) {
+		EditorNode::add_export_plugin_callback(_register_export_plugins);
 		EditorNode::add_init_callback(_editor_init);
 
 		gdscript_translation_parser_plugin.instantiate();

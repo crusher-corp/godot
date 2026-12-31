@@ -36,6 +36,7 @@
 #include "core/os/thread.h"
 #include "core/os/thread_safe.h"
 #include "core/templates/hash_set.h"
+#include "core/templates/local_vector.h"
 #include "core/templates/safe_refcount.h"
 #include "scene/main/node.h"
 
@@ -269,7 +270,9 @@ class EditorFileSystem : public Node {
 	List<String> sources_changed;
 	List<ItemAction> scan_actions;
 	bool updating_scan_actions = false;
+	bool editor_required = false;
 
+	static bool _can_import_without_editor(const String &p_path, HashMap<String, bool> &r_plain_scripts);
 	bool _update_scan_actions();
 
 	void _update_extensions();
@@ -291,8 +294,21 @@ class EditorFileSystem : public Node {
 		String importer;
 		bool threaded = false;
 		int order = 0;
+		uint64_t size = 0;
 		bool operator<(const ImportFile &p_if) const {
-			return order == p_if.order ? (importer < p_if.importer) : (order < p_if.order);
+			if (order != p_if.order) {
+				return order < p_if.order;
+			}
+			if (importer != p_if.importer) {
+				return importer < p_if.importer;
+			}
+			if (threaded != p_if.threaded) {
+				return !threaded; // Keeps the files imported side by side in one group.
+			}
+			if (size != p_if.size) {
+				return size > p_if.size; // The longest imports first, so that none of them is left alone at the end.
+			}
+			return path < p_if.path;
 		}
 	};
 
@@ -359,6 +375,11 @@ class EditorFileSystem : public Node {
 	};
 
 	void _reimport_thread(uint32_t p_index, ImportThreadData *p_import_data);
+	static bool _can_import_scene_threaded(const String &p_path, LocalVector<String> &r_saved_paths);
+
+	// Guards the file tree while scenes are imported side by side, as they add the pictures they extract.
+	// Must not be held while importing or waiting for another thread.
+	Mutex file_tree_mutex;
 
 	static ResourceUID::ID _resource_saver_get_resource_id_for_path(const String &p_path, bool p_generate);
 
@@ -388,6 +409,10 @@ public:
 	bool is_scanning() const;
 	bool is_importing() const { return importing; }
 	bool doing_first_scan() const { return first_scan; }
+	// Scans on the calling thread if disabled.
+	void set_use_threads(bool p_enabled) { use_threads = p_enabled; }
+	// Set by a scan made without `EditorNode` that found something only the editor can do, such as importing files.
+	bool is_editor_required() const { return editor_required; }
 	float get_scanning_progress() const;
 	void scan();
 	void scan_changes();

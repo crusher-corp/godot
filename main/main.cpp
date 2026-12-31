@@ -124,6 +124,7 @@
 #include "editor/doc/doc_tools.h"
 #include "editor/doc/editor_help.h"
 #include "editor/editor_node.h"
+#include "editor/export/editor_export_runner.h"
 #include "editor/file_system/editor_file_system.h"
 #include "editor/file_system/editor_paths.h"
 #include "editor/gui/progress_dialog.h"
@@ -222,6 +223,7 @@ static bool recovery_mode = false;
 static bool auto_build_solutions = false;
 static String debug_server_uri;
 static bool wait_for_import = false;
+static bool import_only = false;
 static bool restore_editor_window_layout = true;
 #ifndef DISABLE_DEPRECATED
 static int converter_max_kb_file = 4 * 1024; // 4MB
@@ -1651,6 +1653,7 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 			editor = true;
 			cmdline_tool = true;
 			wait_for_import = true;
+			import_only = true;
 			quit_after = 1;
 		} else if (arg == "--export-release" || arg == "--export-debug" ||
 				arg == "--export-pack" || arg == "--export-patch") { // Export project
@@ -3335,7 +3338,9 @@ Error Main::setup2(bool p_show_boot_logo) {
 		OS::get_singleton()->benchmark_begin_measure("Servers", "Input");
 
 		input = memnew(Input);
-		OS::get_singleton()->initialize_joypads();
+		if (!cmdline_tool) { // Looking for joypads takes a while.
+			OS::get_singleton()->initialize_joypads();
+		}
 
 		OS::get_singleton()->benchmark_end_measure("Servers", "Input");
 	}
@@ -4080,6 +4085,8 @@ int Main::start() {
 	bool doc_tool_implicit_cwd = false;
 	BitField<DocTools::GenerateFlags> gen_flags = {};
 	String _export_preset;
+	EditorExportRunner::Request export_request;
+	bool run_without_editor = false;
 	Vector<String> patches;
 	bool export_debug = false;
 	bool export_pack_only = false;
@@ -4662,12 +4669,30 @@ int Main::start() {
 				translation_server->get_editor_domain()->set_pseudolocalization_enabled(true);
 			}
 
-			editor_node = memnew(EditorNode);
-			sml->get_root()->add_child(editor_node);
-
 			if (!_export_preset.is_empty()) {
-				editor_node->export_preset(_export_preset, positional_arg, export_debug, export_pack_only, install_android_build_template, export_patch, patches);
+				export_request.preset = _export_preset;
+				export_request.path = positional_arg;
+				export_request.debug = export_debug;
+				export_request.pack_only = export_pack_only;
+				export_request.android_build_template = install_android_build_template;
+				export_request.patch = export_patch;
+				export_request.patches = patches;
 				game_path = ""; // Do not load anything.
+
+				run_without_editor = !auto_build_solutions && EditorExportRunner::can_run(export_request);
+			} else if (import_only) {
+				export_request.import_only = true;
+				run_without_editor = !auto_build_solutions && EditorExportRunner::can_run(export_request);
+			}
+
+			if (run_without_editor) {
+				EditorNode::init_resource_state();
+			} else {
+				editor_node = memnew(EditorNode);
+				sml->get_root()->add_child(editor_node);
+				if (!export_request.preset.is_empty()) {
+					editor_node->export_preset(export_request);
+				}
 			}
 
 			OS::get_singleton()->benchmark_end_measure("Startup", "Editor");
@@ -4790,7 +4815,7 @@ int Main::start() {
 			local_game_path = ProjectSettings::get_singleton()->localize_path(local_game_path);
 
 #ifdef TOOLS_ENABLED
-			if (editor) {
+			if (editor && !run_without_editor) {
 				if (!recovery_mode && (game_path != ResourceUID::ensure_path(String(GLOBAL_GET("application/run/main_scene"))) || !editor_node->has_scenes_in_session())) {
 					Error serr = editor_node->open_scene(local_game_path);
 					if (serr != OK) {
@@ -4911,6 +4936,29 @@ int Main::start() {
 	}
 
 	GDExtensionManager::get_singleton()->startup();
+
+#ifdef TOOLS_ENABLED
+	if (run_without_editor) {
+		switch (EditorExportRunner::run(export_request)) {
+			case EditorExportRunner::RESULT_SUCCESS: {
+				// Nothing left to run.
+				OS::get_singleton()->delete_main_loop();
+				return EXIT_SUCCESS;
+			} break;
+			case EditorExportRunner::RESULT_FAILED: {
+				OS::get_singleton()->delete_main_loop();
+				return EXIT_FAILURE;
+			} break;
+			case EditorExportRunner::RESULT_NEEDS_EDITOR: {
+				EditorNode *node = memnew(EditorNode);
+				Object::cast_to<SceneTree>(main_loop)->get_root()->add_child(node);
+				if (!export_request.import_only) {
+					node->export_preset(export_request);
+				}
+			} break;
+		}
+	}
+#endif // TOOLS_ENABLED
 
 #ifdef MACOS_ENABLED
 	// TODO: Used to fix full-screen splash drawing on macOS, processing events before main loop is fully initialized cause issues on Wayland, and has no effect on other platforms.

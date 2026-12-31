@@ -32,6 +32,7 @@
 
 TEST_FORCE_LINK(test_resource)
 
+#include "core/io/packed_data_container.h"
 #include "core/io/resource.h"
 #include "core/io/resource_loader.h"
 #include "core/io/resource_saver.h"
@@ -572,6 +573,23 @@ TEST_CASE("[Resource] Saving and loading") {
 	CHECK_MESSAGE(
 			loaded_child_resource_text->get_name() == "I'm a child resource",
 			"The loaded child resource name should be equal to the expected value.");
+}
+
+TEST_CASE("[Resource] Classes used by a binary resource") {
+	Ref<Resource> resource = memnew(Resource);
+	Ref<PackedDataContainer> child_resource = memnew(PackedDataContainer);
+	resource->set_meta("other_resource", child_resource);
+	const String save_path = TestUtils::get_temp_path("classes_used.res");
+
+	for (const BitField<ResourceSaver::SaverFlags> flags : { ResourceSaver::FLAG_NONE, ResourceSaver::FLAG_COMPRESS }) {
+		CAPTURE(int64_t(flags));
+		REQUIRE(ResourceSaver::save(resource, save_path, flags) == OK);
+		HashSet<StringName> classes;
+		ResourceLoader::get_classes_used(save_path, &classes);
+		CHECK(classes.size() == 2);
+		CHECK(classes.has("Resource"));
+		CHECK(classes.has("PackedDataContainer"));
+	}
 }
 
 TEST_CASE("[Resource] Breaking circular references on save") {

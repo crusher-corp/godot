@@ -80,6 +80,8 @@ public:
 	virtual void get_import_options(const String &p_path, List<ResourceImporter::ImportOption> *r_options);
 	virtual Variant get_option_visibility(const String &p_path, const String &p_scene_import_type, const String &p_option, const HashMap<StringName, Variant> &p_options);
 	virtual void handle_compatibility_options(HashMap<StringName, Variant> &p_import_params) const {}
+	// Whether `import_scene()` can run for several files at the same time.
+	virtual bool can_import_threaded() const { return false; }
 };
 
 VARIANT_BITFIELD_CAST(EditorSceneFormatImporter::ImportFlags)
@@ -116,9 +118,10 @@ public:
 	};
 
 private:
-	mutable const HashMap<StringName, Variant> *current_options = nullptr;
-	mutable const Dictionary *current_options_dict = nullptr;
-	List<ResourceImporter::ImportOption> *current_option_list = nullptr;
+	// Only set during a call, and scenes can be imported side by side.
+	static inline thread_local const HashMap<StringName, Variant> *current_options = nullptr;
+	static inline thread_local const Dictionary *current_options_dict = nullptr;
+	static inline thread_local List<ResourceImporter::ImportOption> *current_option_list = nullptr;
 
 protected:
 	GDVIRTUAL1(_get_internal_import_options, int)
@@ -133,6 +136,9 @@ protected:
 	static void _bind_methods();
 
 public:
+	// Whether the plugin can process several scenes at the same time.
+	virtual bool can_process_threaded() const { return false; }
+
 	Variant get_option_value(const StringName &p_name) const;
 	void add_import_option(const String &p_name, const Variant &p_default_value);
 	void add_import_option_advanced(Variant::Type p_type, const String &p_name, const Variant &p_default_value, PropertyHint p_hint = PROPERTY_HINT_NONE, const String &p_hint_string = String(), int p_usage_flags = PROPERTY_USAGE_DEFAULT);
@@ -243,6 +249,8 @@ public:
 	static void add_scene_importer(Ref<EditorSceneFormatImporter> p_importer, bool p_first_priority = false);
 	static void remove_scene_importer(Ref<EditorSceneFormatImporter> p_importer);
 	static void get_scene_importer_extensions(List<String> *p_extensions);
+	// Whether scenes of this type can be imported side by side, as far as importers and plugins are concerned.
+	static bool can_import_extension_threaded(const String &p_extension);
 
 	static void clean_up_importer_plugins();
 

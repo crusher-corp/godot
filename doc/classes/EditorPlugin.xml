@@ -6,6 +6,7 @@
 	<description>
 		Plugins are used by the editor to extend functionality. The most common types of plugins are those which edit a given node or resource type, import plugins and export plugins. See also [EditorScript] to add functions to the editor.
 		[b]Note:[/b] Some names in this class contain "left" or "right" (e.g. [constant DOCK_SLOT_LEFT_UL]). These APIs assume left-to-right layout, and would be backwards when using right-to-left layout. These names are kept for compatibility reasons.
+		[b]Note:[/b] A command line export doesn't start the editor interface, and doesn't load editor plugins, unless a plugin can change the export. An addon can if its scripts add an export or import plugin, an autoload or a project setting. A GDExtension can if it registers an [EditorExportPlugin], an [EditorSceneFormatImporter] or an [EditorScenePostImportPlugin]. An [EditorImportPlugin] it registers is used with its default state. To decide it yourself, set [code]affects_export[/code] to [code]true[/code] or [code]false[/code], in the [code][plugin][/code] section of [code]plugin.cfg[/code] or the [code][configuration][/code] section of the [code].gdextension[/code] file.
 	</description>
 	<tutorials>
 		<link title="Editor plugins documentation index">$DOCS_URL/tutorials/plugins/editor/index.html</link>

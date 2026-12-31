@@ -33,6 +33,8 @@
 #include "crash_handler_linuxbsd.h"
 
 #include "core/input/input_event.h"
+#include "core/os/mutex.h"
+#include "core/templates/hash_map.h"
 #include "drivers/alsa/audio_driver_alsa.h"
 #include "drivers/alsamidi/midi_driver_alsamidi.h"
 #include "drivers/pulseaudio/audio_driver_pulseaudio.h"
@@ -52,6 +54,8 @@ class OS_LinuxBSD : public OS_Unix {
 	bool font_config_initialized = false;
 	FcConfig *config = nullptr;
 	FcObjectSet *object_set = nullptr;
+	mutable Mutex system_font_mutex;
+	mutable HashMap<String, Vector<String>> system_font_paths; // Earlier answers of get_system_font_path_for_text().
 
 	int _weight_to_fc(int p_weight) const;
 	int _stretch_to_fc(int p_stretch) const;

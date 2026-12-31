@@ -783,6 +783,16 @@ Vector<String> OS_LinuxBSD::get_system_font_path_for_text(const String &p_font_n
 		ERR_FAIL_V_MSG(Vector<String>(), "Unable to load fontconfig, system font support is disabled.");
 	}
 
+	// Text is shaped again and again, and asked for one character at a time, while a search takes milliseconds.
+	// Fontconfig reads the installed fonts only once, so the answer does not change.
+	const String key = vformat("%s\n%s\n%s\n%d\n%d\n%d", p_font_name, p_text, p_locale, p_weight, p_stretch, (int)p_italic);
+	{
+		MutexLock lock(system_font_mutex);
+		if (const Vector<String> *known = system_font_paths.getptr(key)) {
+			return *known;
+		}
+	}
+
 	Vector<String> ret;
 	static const char *allowed_formats[] = { "TrueType", "CFF" };
 	for (size_t i = 0; i < std_size(allowed_formats); i++) {
@@ -825,6 +835,11 @@ Vector<String> OS_LinuxBSD::get_system_font_path_for_text(const String &p_font_n
 		}
 	}
 
+	MutexLock lock(system_font_mutex);
+	if (system_font_paths.size() >= 4096) {
+		system_font_paths.clear();
+	}
+	system_font_paths.insert(key, ret);
 	return ret;
 #else
 	ERR_FAIL_V_MSG(Vector<String>(), "Godot was compiled without fontconfig, system font support is disabled.");

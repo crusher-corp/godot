@@ -568,8 +568,13 @@ String ResourceFormatImporter::get_import_settings_hash() const {
 	sorted_importers.sort_custom<SortImporterByName>();
 
 	String hash;
-	for (int i = 0; i < sorted_importers.size(); i++) {
-		hash += ":" + sorted_importers[i]->get_importer_name() + ":" + sorted_importers[i]->get_import_settings_string();
+	for (const Ref<ResourceImporter> &importer : sorted_importers) {
+		// Importers without settings can't invalidate anything. Leaving them out keeps the hash the same
+		// if importers from plugins come and go.
+		const String settings = importer->get_import_settings_string();
+		if (!settings.is_empty()) {
+			hash += ":" + importer->get_importer_name() + ":" + settings;
+		}
 	}
 	return hash.md5_text();
 }

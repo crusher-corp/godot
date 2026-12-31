@@ -91,6 +91,9 @@
 #include "editor/gui/progress_dialog.h"
 #include "editor/gui/window_wrapper.h"
 #include "editor/import/3d/editor_import_collada.h"
+#include "editor/import/3d/post_import_plugin_skeleton_renamer.h"
+#include "editor/import/3d/post_import_plugin_skeleton_rest_fixer.h"
+#include "editor/import/3d/post_import_plugin_skeleton_track_organizer.h"
 #include "editor/import/3d/resource_importer_obj.h"
 #include "editor/import/3d/resource_importer_scene.h"
 #include "editor/import/3d/scene_import_settings.h"
@@ -1401,97 +1404,13 @@ void EditorNode::_fs_changed() {
 	_mark_unsaved_scenes();
 
 	// FIXME: Move this to a cleaner location, it's hacky to do this in _fs_changed.
-	String export_error;
-	Error err = OK;
 	// It's important to wait for the first scan to finish; otherwise, scripts or resources might not be imported.
 	if (!export_defer.preset.is_empty() && !EditorFileSystem::get_singleton()->is_scanning()) {
-		String preset_name = export_defer.preset;
-		// Ensures export_project does not loop infinitely, because notifications may
+		// Ensures the export does not loop infinitely, because notifications may
 		// come during the export.
+		const EditorExportRunner::Request request = export_defer;
 		export_defer.preset = "";
-		Ref<EditorExportPreset> export_preset;
-		for (int i = 0; i < EditorExport::get_singleton()->get_export_preset_count(); ++i) {
-			export_preset = EditorExport::get_singleton()->get_export_preset(i);
-			if (export_preset->get_name() == preset_name) {
-				break;
-			}
-			export_preset.unref();
-		}
-
-		if (export_preset.is_null()) {
-			Ref<DirAccess> da = DirAccess::create(DirAccess::ACCESS_RESOURCES);
-			if (da->file_exists("res://export_presets.cfg")) {
-				err = FAILED;
-				export_error = vformat(
-						"Invalid export preset name: %s.\nThe following presets were detected in this project's `export_presets.cfg`:\n\n",
-						preset_name);
-				for (int i = 0; i < EditorExport::get_singleton()->get_export_preset_count(); ++i) {
-					// Write the preset name between double quotes since it needs to be written between quotes on the command line if it contains spaces.
-					export_error += vformat("        \"%s\"\n", EditorExport::get_singleton()->get_export_preset(i)->get_name());
-				}
-			} else {
-				err = FAILED;
-				export_error = "This project doesn't have an `export_presets.cfg` file at its root.\nCreate an export preset from the \"Project > Export\" dialog and try again.";
-			}
-		} else {
-			Ref<EditorExportPlatform> platform = export_preset->get_platform();
-			const String export_path = export_defer.path.is_empty() ? export_preset->get_export_path() : export_defer.path;
-			if (export_path.is_empty()) {
-				err = FAILED;
-				export_error = vformat("Export preset \"%s\" doesn't have a default export path, and none was specified.", preset_name);
-			} else if (platform.is_null()) {
-				err = FAILED;
-				export_error = vformat("Export preset \"%s\" doesn't have a matching platform.", preset_name);
-			} else {
-				export_preset->update_value_overrides();
-				if (export_defer.pack_only) { // Only export .pck or .zip data pack.
-					if (export_path.ends_with(".zip")) {
-						if (export_defer.patch) {
-							err = platform->export_zip_patch(export_preset, export_defer.debug, export_path, export_defer.patches);
-						} else {
-							err = platform->export_zip(export_preset, export_defer.debug, export_path);
-						}
-					} else if (export_path.ends_with(".pck")) {
-						if (export_defer.patch) {
-							err = platform->export_pack_patch(export_preset, export_defer.debug, export_path, export_defer.patches);
-						} else {
-							err = platform->export_pack(export_preset, export_defer.debug, export_path);
-						}
-					} else {
-						ERR_PRINT(vformat("Export path \"%s\" doesn't end with a supported extension.", export_path));
-						err = FAILED;
-					}
-				} else { // Normal project export.
-					String config_error;
-					bool missing_templates;
-					if (export_defer.android_build_template) {
-						export_template_manager->install_android_template(export_preset);
-					}
-					if (!platform->can_export(export_preset, config_error, missing_templates, export_defer.debug)) {
-						ERR_PRINT(vformat("Cannot export project with preset \"%s\" due to configuration errors:\n%s", preset_name, config_error));
-						err = missing_templates ? ERR_FILE_NOT_FOUND : ERR_UNCONFIGURED;
-					} else {
-						platform->clear_messages();
-						err = platform->export_project(export_preset, export_defer.debug, export_path);
-					}
-				}
-				if (err != OK) {
-					export_error = vformat("Project export for preset \"%s\" failed.", preset_name);
-				} else if (platform->get_worst_message_type() >= EditorExportPlatform::EXPORT_MESSAGE_WARNING) {
-					export_error = vformat("Project export for preset \"%s\" completed with warnings.", preset_name);
-				}
-			}
-		}
-
-		if (err != OK) {
-			ERR_PRINT(export_error);
-			_exit_editor(EXIT_FAILURE);
-			return;
-		}
-		if (!export_error.is_empty()) {
-			WARN_PRINT(export_error);
-		}
-		_exit_editor(EXIT_SUCCESS);
+		_exit_editor(EditorExportRunner::export_preset(request, export_template_manager) == OK ? EXIT_SUCCESS : EXIT_FAILURE);
 	}
 }
 
@@ -5746,6 +5665,10 @@ void EditorNode::notify_all_debug_sessions_exited() {
 
 void EditorNode::add_io_error(const String &p_error) {
 	DEV_ASSERT(Thread::get_caller_id() == Thread::get_main_id());
+	if (!singleton) {
+		ERR_PRINT(p_error);
+		return;
+	}
 	singleton->load_errors->add_image(singleton->theme->get_icon(SNAME("Error"), EditorStringName(EditorIcons)));
 	singleton->load_errors->add_text(p_error + "\n");
 	// When a progress dialog is displayed, we will wait for it ot close before displaying
@@ -5759,6 +5682,10 @@ void EditorNode::add_io_error(const String &p_error) {
 
 void EditorNode::add_io_warning(const String &p_warning) {
 	DEV_ASSERT(Thread::get_caller_id() == Thread::get_main_id());
+	if (!singleton) {
+		WARN_PRINT(p_warning);
+		return;
+	}
 	singleton->load_errors->add_image(singleton->theme->get_icon(SNAME("Warning"), EditorStringName(EditorIcons)));
 	singleton->load_errors->add_text(p_warning + "\n");
 	// When a progress dialog is displayed, we will wait for it ot close before displaying
@@ -6154,9 +6081,9 @@ static int last_progress_step = 0;
 static double last_progress_time = 0;
 
 void EditorNode::progress_add_task(const String &p_task, const String &p_label, int p_steps, bool p_can_cancel) {
-	if (!singleton) {
+	if (!singleton && !EditorExportRunner::is_running()) {
 		return;
-	} else if (singleton->cmdline_mode) {
+	} else if (is_cmdline_mode()) {
 		print_line_rich(vformat("[   0%% ] [color=gray][b]%s[/b] | Started %s (%d steps)[/color]", p_task, p_label, p_steps));
 		progress_total_steps[p_task] = p_steps;
 	} else if (singleton->progress_dialog) {
@@ -6165,9 +6092,9 @@ void EditorNode::progress_add_task(const String &p_task, const String &p_label, 
 }
 
 bool EditorNode::progress_task_step(const String &p_task, const String &p_state, int p_step, bool p_force_refresh) {
-	if (!singleton) {
+	if (!singleton && !EditorExportRunner::is_running()) {
 		return false;
-	} else if (singleton->cmdline_mode) {
+	} else if (is_cmdline_mode()) {
 		double current_time = USEC_TO_SEC(OS::get_singleton()->get_ticks_usec());
 		double elapsed_time = current_time - last_progress_time;
 		if (p_task != last_progress_task || p_state != last_progress_state || p_step != last_progress_step || elapsed_time >= 1.0) {
@@ -6189,9 +6116,9 @@ bool EditorNode::progress_task_step(const String &p_task, const String &p_state,
 }
 
 void EditorNode::progress_end_task(const String &p_task) {
-	if (!singleton) {
+	if (!singleton && !EditorExportRunner::is_running()) {
 		return;
-	} else if (singleton->cmdline_mode) {
+	} else if (is_cmdline_mode()) {
 		progress_total_steps.erase(p_task);
 		print_line_rich(vformat("[color=green][ DONE ][/color] [b]%s[/b]\n", p_task));
 	} else if (singleton->progress_dialog) {
@@ -6200,15 +6127,21 @@ void EditorNode::progress_end_task(const String &p_task) {
 }
 
 void EditorNode::progress_add_task_bg(const String &p_task, const String &p_label, int p_steps) {
-	singleton->progress_hb->add_task(p_task, p_label, p_steps);
+	if (singleton) {
+		singleton->progress_hb->add_task(p_task, p_label, p_steps);
+	}
 }
 
 void EditorNode::progress_task_step_bg(const String &p_task, int p_step) {
-	singleton->progress_hb->task_step(p_task, p_step);
+	if (singleton) {
+		singleton->progress_hb->task_step(p_task, p_step);
+	}
 }
 
 void EditorNode::progress_end_task_bg(const String &p_task) {
-	singleton->progress_hb->end_task(p_task);
+	if (singleton) {
+		singleton->progress_hb->end_task(p_task);
+	}
 }
 
 void EditorNode::_progress_dialog_visibility_changed() {
@@ -6461,6 +6394,8 @@ void EditorNode::_file_dialog_unregister(FileDialog *p_dialog) {
 }
 
 Vector<EditorNodeInitCallback> EditorNode::_init_callbacks;
+Vector<EditorNodeInitCallback> EditorNode::_importer_callbacks;
+Vector<EditorNodeInitCallback> EditorNode::_export_plugin_callbacks;
 
 void EditorNode::_begin_first_scan() {
 	if (!waiting_for_first_scan) {
@@ -6469,16 +6404,9 @@ void EditorNode::_begin_first_scan() {
 	requested_first_scan = true;
 }
 
-Error EditorNode::export_preset(const String &p_preset, const String &p_path, bool p_debug, bool p_pack_only, bool p_android_build_template, bool p_patch, const Vector<String> &p_patches) {
-	export_defer.preset = p_preset;
-	export_defer.path = p_path;
-	export_defer.debug = p_debug;
-	export_defer.pack_only = p_pack_only;
-	export_defer.android_build_template = p_android_build_template;
-	export_defer.patch = p_patch;
-	export_defer.patches = p_patches;
+void EditorNode::export_preset(const EditorExportRunner::Request &p_request) {
+	export_defer = p_request;
 	cmdline_mode = true;
-	return OK;
 }
 
 bool EditorNode::is_project_exporting() const {
@@ -6845,12 +6773,17 @@ bool EditorNode::immediate_confirmation_dialog(const String &p_text, const Strin
 }
 
 bool EditorNode::is_cmdline_mode() {
+	if (EditorExportRunner::is_running()) {
+		return true;
+	}
 	ERR_FAIL_NULL_V(singleton, false);
 	return singleton->cmdline_mode;
 }
 
 void EditorNode::cleanup() {
 	_init_callbacks.clear();
+	_importer_callbacks.clear();
+	_export_plugin_callbacks.clear();
 }
 
 void EditorNode::_update_layouts_menu() {
@@ -8599,6 +8532,197 @@ HashMap<String, Variant> EditorNode::get_initial_settings() {
 	return settings;
 }
 
+void EditorNode::init_resource_state() {
+	PortableCompressedTexture2D::set_keep_all_compressed_buffers(true);
+
+	// No scripting by default if in editor (except for tool).
+	ScriptServer::set_scripting_enabled(false);
+
+	SceneState::set_disable_placeholders(true);
+	ResourceLoader::clear_translation_remaps(); // Using no remaps if in editor.
+	ResourceLoader::set_create_missing_resources_if_class_unavailable(true);
+	ResourceLoader::set_abort_on_missing_resources(false);
+
+	Ref<TranslationDomain> domain = TranslationServer::get_singleton()->get_main_domain();
+	domain->set_enabled(false);
+	domain->set_locale_override(TranslationServer::get_singleton()->get_fallback_locale());
+
+	// Load settings.
+	if (!EditorSettings::get_singleton()) {
+		EditorSettings::create();
+	}
+
+	FileAccess::set_backup_save(EDITOR_GET("filesystem/on_save/safe_save_on_backup_then_rename"));
+}
+
+void EditorNode::register_importers() {
+	// An export that turned out to need the editor has registered them already.
+	static bool registered = false;
+	if (registered) {
+		return;
+	}
+	registered = true;
+
+	Ref<ResourceImporterTexture> import_texture;
+	import_texture.instantiate(true);
+	ResourceFormatImporter::get_singleton()->add_importer(import_texture);
+
+	Ref<ResourceImporterStreamedTexture> import_streamed_texture;
+	import_streamed_texture.instantiate(true);
+	ResourceFormatImporter::get_singleton()->add_importer(import_streamed_texture);
+
+	Ref<ResourceImporterLayeredTexture> import_cubemap;
+	import_cubemap.instantiate();
+	import_cubemap->set_mode(ResourceImporterLayeredTexture::MODE_CUBEMAP);
+	ResourceFormatImporter::get_singleton()->add_importer(import_cubemap);
+
+	Ref<ResourceImporterLayeredTexture> import_array;
+	import_array.instantiate();
+	import_array->set_mode(ResourceImporterLayeredTexture::MODE_2D_ARRAY);
+	ResourceFormatImporter::get_singleton()->add_importer(import_array);
+
+	Ref<ResourceImporterLayeredTexture> import_cubemap_array;
+	import_cubemap_array.instantiate();
+	import_cubemap_array->set_mode(ResourceImporterLayeredTexture::MODE_CUBEMAP_ARRAY);
+	ResourceFormatImporter::get_singleton()->add_importer(import_cubemap_array);
+
+	Ref<ResourceImporterLayeredTexture> import_3d = memnew(ResourceImporterLayeredTexture(true));
+	import_3d->set_mode(ResourceImporterLayeredTexture::MODE_3D);
+	ResourceFormatImporter::get_singleton()->add_importer(import_3d);
+
+	Ref<ResourceImporterImage> import_image;
+	import_image.instantiate();
+	ResourceFormatImporter::get_singleton()->add_importer(import_image);
+
+	Ref<ResourceImporterSVG> import_svg;
+	import_svg.instantiate();
+	ResourceFormatImporter::get_singleton()->add_importer(import_svg);
+
+	Ref<ResourceImporterTextureAtlas> import_texture_atlas;
+	import_texture_atlas.instantiate();
+	ResourceFormatImporter::get_singleton()->add_importer(import_texture_atlas);
+
+	Ref<ResourceImporterDynamicFont> import_font_data_dynamic;
+	import_font_data_dynamic.instantiate();
+	ResourceFormatImporter::get_singleton()->add_importer(import_font_data_dynamic);
+
+	Ref<ResourceImporterBMFont> import_font_data_bmfont;
+	import_font_data_bmfont.instantiate();
+	ResourceFormatImporter::get_singleton()->add_importer(import_font_data_bmfont);
+
+	Ref<ResourceImporterImageFont> import_font_data_image;
+	import_font_data_image.instantiate();
+	ResourceFormatImporter::get_singleton()->add_importer(import_font_data_image);
+
+	Ref<ResourceImporterCSVTranslation> import_csv_translation;
+	import_csv_translation.instantiate();
+	ResourceFormatImporter::get_singleton()->add_importer(import_csv_translation);
+
+	Ref<ResourceImporterWAV> import_wav;
+	import_wav.instantiate();
+	ResourceFormatImporter::get_singleton()->add_importer(import_wav);
+
+	Ref<ResourceImporterShaderFile> import_shader_file;
+	import_shader_file.instantiate();
+	ResourceFormatImporter::get_singleton()->add_importer(import_shader_file);
+
+	Ref<ResourceImporterOBJ> import_obj;
+	import_obj.instantiate();
+	ResourceFormatImporter::get_singleton()->add_importer(import_obj);
+
+	Ref<ResourceImporterScene> import_model_as_scene;
+	import_model_as_scene.instantiate("PackedScene");
+	ResourceFormatImporter::get_singleton()->add_importer(import_model_as_scene);
+
+	Ref<ResourceImporterScene> import_model_as_animation;
+	import_model_as_animation.instantiate("AnimationLibrary");
+	ResourceFormatImporter::get_singleton()->add_importer(import_model_as_animation);
+
+	Ref<ResourceImporterScene> import_scene_as_mesh_library = memnew(ResourceImporterScene("MeshLibrary"));
+	ResourceFormatImporter::get_singleton()->add_importer(import_scene_as_mesh_library);
+
+	Ref<ResourceImporterScene> import_scene_as_single_mesh = memnew(ResourceImporterScene("ArrayMesh"));
+	ResourceFormatImporter::get_singleton()->add_importer(import_scene_as_single_mesh);
+
+	{
+		Ref<EditorSceneFormatImporterCollada> import_collada;
+		import_collada.instantiate();
+		ResourceImporterScene::add_scene_importer(import_collada);
+
+		Ref<EditorOBJImporter> import_obj2;
+		import_obj2.instantiate();
+		ResourceImporterScene::add_scene_importer(import_obj2);
+
+		Ref<EditorSceneFormatImporterESCN> import_escn;
+		import_escn.instantiate();
+		ResourceImporterScene::add_scene_importer(import_escn);
+	}
+
+	{
+		// Retargeting with bone maps.
+		Ref<PostImportPluginSkeletonTrackOrganizer> track_organizer;
+		track_organizer.instantiate();
+		ResourceImporterScene::add_post_importer_plugin(track_organizer);
+
+		Ref<PostImportPluginSkeletonRenamer> renamer;
+		renamer.instantiate();
+		ResourceImporterScene::add_post_importer_plugin(renamer);
+
+		Ref<PostImportPluginSkeletonRestFixer> rest_fixer;
+		rest_fixer.instantiate();
+		ResourceImporterScene::add_post_importer_plugin(rest_fixer);
+	}
+
+	Ref<ResourceImporterBitMap> import_bitmap;
+	import_bitmap.instantiate();
+	ResourceFormatImporter::get_singleton()->add_importer(import_bitmap);
+
+	for (const EditorNodeInitCallback &callback : _importer_callbacks) {
+		callback();
+	}
+}
+
+void EditorNode::register_export_plugins() {
+	Ref<GDExtensionExportPlugin> gdextension_export_plugin;
+	gdextension_export_plugin.instantiate();
+
+	EditorExport::get_singleton()->add_export_plugin(gdextension_export_plugin);
+
+	Ref<DedicatedServerExportPlugin> dedicated_server_export_plugin;
+	dedicated_server_export_plugin.instantiate();
+
+	EditorExport::get_singleton()->add_export_plugin(dedicated_server_export_plugin);
+
+#ifdef RD_ENABLED
+	Ref<ShaderBakerExportPlugin> shader_baker_export_plugin;
+	shader_baker_export_plugin.instantiate();
+
+#ifdef VULKAN_ENABLED
+	Ref<ShaderBakerExportPluginPlatformVulkan> shader_baker_export_plugin_platform_vulkan;
+	shader_baker_export_plugin_platform_vulkan.instantiate();
+	shader_baker_export_plugin->add_platform(shader_baker_export_plugin_platform_vulkan);
+#endif
+
+#ifdef D3D12_ENABLED
+	Ref<ShaderBakerExportPluginPlatformD3D12> shader_baker_export_plugin_platform_d3d12;
+	shader_baker_export_plugin_platform_d3d12.instantiate();
+	shader_baker_export_plugin->add_platform(shader_baker_export_plugin_platform_d3d12);
+#endif
+
+#ifdef METAL_ENABLED
+	Ref<ShaderBakerExportPluginPlatformMetal> shader_baker_export_plugin_platform_metal;
+	shader_baker_export_plugin_platform_metal.instantiate();
+	shader_baker_export_plugin->add_platform(shader_baker_export_plugin_platform_metal);
+#endif
+
+	EditorExport::get_singleton()->add_export_plugin(shader_baker_export_plugin);
+#endif // RD_ENABLED
+
+	for (const EditorNodeInitCallback &callback : _export_plugin_callbacks) {
+		callback();
+	}
+}
+
 EditorNode::EditorNode() {
 	DEV_ASSERT(!singleton);
 	singleton = this;
@@ -8609,7 +8733,6 @@ EditorNode::EditorNode() {
 	Resource::_get_local_scene_func = _resource_get_edited_scene;
 
 	{
-		PortableCompressedTexture2D::set_keep_all_compressed_buffers(true);
 		RenderingServer::get_singleton()->set_debug_generate_wireframes(true);
 
 		AudioServer::get_singleton()->set_enable_tagging_used_audio_streams(true);
@@ -8629,9 +8752,6 @@ EditorNode::EditorNode() {
 		PhysicsServer2D::get_singleton()->set_active(false);
 #endif // PHYSICS_2D_DISABLED
 
-		// No scripting by default if in editor (except for tool).
-		ScriptServer::set_scripting_enabled(false);
-
 		if (!DisplayServer::get_singleton()->is_touchscreen_available()) {
 			// Only if no touchscreen ui hint, disable emulation just in case.
 			Input::get_singleton()->set_emulate_touch_from_mouse(false);
@@ -8641,9 +8761,7 @@ EditorNode::EditorNode() {
 		}
 	}
 
-	SceneState::set_disable_placeholders(true);
-	ResourceLoader::clear_translation_remaps(); // Using no remaps if in editor.
-	ResourceLoader::set_create_missing_resources_if_class_unavailable(true);
+	init_resource_state();
 
 	EditorPropertyNameProcessor *epnp = memnew(EditorPropertyNameProcessor);
 	add_child(epnp);
@@ -8655,22 +8773,11 @@ EditorNode::EditorNode() {
 	ProjectSettings::get_singleton()->connect("settings_changed", callable_mp(this, &EditorNode::_update_from_settings));
 	GDExtensionManager::get_singleton()->connect("extensions_reloaded", callable_mp(this, &EditorNode::_gdextensions_reloaded));
 
-	Ref<TranslationDomain> domain = TranslationServer::get_singleton()->get_main_domain();
-	domain->set_enabled(false);
-	domain->set_locale_override(TranslationServer::get_singleton()->get_fallback_locale());
-
-	// Load settings.
-	if (!EditorSettings::get_singleton()) {
-		EditorSettings::create();
-	}
-
 	ED_SHORTCUT("editor/lock_selected_nodes", TTRC("Lock Selected Node(s)"), KeyModifierMask::CMD_OR_CTRL | Key::L);
 	ED_SHORTCUT("editor/unlock_selected_nodes", TTRC("Unlock Selected Node(s)"), KeyModifierMask::CMD_OR_CTRL | KeyModifierMask::SHIFT | Key::L);
 	ED_SHORTCUT("editor/group_selected_nodes", TTRC("Group Selected Node(s)"), KeyModifierMask::CMD_OR_CTRL | Key::G);
 	ED_SHORTCUT("editor/ungroup_selected_nodes", TTRC("Ungroup Selected Node(s)"), KeyModifierMask::CMD_OR_CTRL | KeyModifierMask::SHIFT | Key::G);
 	ED_SHORTCUT("editor/toggle_selected_nodes_visibility", TTRC("Toggle Selected Node(s) Visibility"), Key::H);
-
-	FileAccess::set_backup_save(EDITOR_GET("filesystem/on_save/safe_save_on_backup_then_rename"));
 
 	_update_vsync_mode();
 
@@ -8746,7 +8853,6 @@ EditorNode::EditorNode() {
 	Control::set_root_layout_direction(ed_root_dir);
 	Window::set_root_layout_direction(ed_root_dir);
 
-	ResourceLoader::set_abort_on_missing_resources(false);
 	ResourceLoader::set_error_notify_func(&EditorNode::add_io_error);
 	ResourceLoader::set_dependency_error_notify_func(&EditorNode::_dependency_error_report);
 
@@ -8755,107 +8861,8 @@ EditorNode::EditorNode() {
 		callable_mp(EditorInterface::get_singleton(), &EditorInterface::mark_scene_as_unsaved).call_deferred();
 	});
 
-	{
-		// Register importers at the beginning, so dialogs are created with the right extensions.
-		Ref<ResourceImporterTexture> import_texture;
-		import_texture.instantiate(true);
-		ResourceFormatImporter::get_singleton()->add_importer(import_texture);
-
-		Ref<ResourceImporterStreamedTexture> import_streamed_texture;
-		import_streamed_texture.instantiate(true);
-		ResourceFormatImporter::get_singleton()->add_importer(import_streamed_texture);
-
-		Ref<ResourceImporterLayeredTexture> import_cubemap;
-		import_cubemap.instantiate();
-		import_cubemap->set_mode(ResourceImporterLayeredTexture::MODE_CUBEMAP);
-		ResourceFormatImporter::get_singleton()->add_importer(import_cubemap);
-
-		Ref<ResourceImporterLayeredTexture> import_array;
-		import_array.instantiate();
-		import_array->set_mode(ResourceImporterLayeredTexture::MODE_2D_ARRAY);
-		ResourceFormatImporter::get_singleton()->add_importer(import_array);
-
-		Ref<ResourceImporterLayeredTexture> import_cubemap_array;
-		import_cubemap_array.instantiate();
-		import_cubemap_array->set_mode(ResourceImporterLayeredTexture::MODE_CUBEMAP_ARRAY);
-		ResourceFormatImporter::get_singleton()->add_importer(import_cubemap_array);
-
-		Ref<ResourceImporterLayeredTexture> import_3d = memnew(ResourceImporterLayeredTexture(true));
-		import_3d->set_mode(ResourceImporterLayeredTexture::MODE_3D);
-		ResourceFormatImporter::get_singleton()->add_importer(import_3d);
-
-		Ref<ResourceImporterImage> import_image;
-		import_image.instantiate();
-		ResourceFormatImporter::get_singleton()->add_importer(import_image);
-
-		Ref<ResourceImporterSVG> import_svg;
-		import_svg.instantiate();
-		ResourceFormatImporter::get_singleton()->add_importer(import_svg);
-
-		Ref<ResourceImporterTextureAtlas> import_texture_atlas;
-		import_texture_atlas.instantiate();
-		ResourceFormatImporter::get_singleton()->add_importer(import_texture_atlas);
-
-		Ref<ResourceImporterDynamicFont> import_font_data_dynamic;
-		import_font_data_dynamic.instantiate();
-		ResourceFormatImporter::get_singleton()->add_importer(import_font_data_dynamic);
-
-		Ref<ResourceImporterBMFont> import_font_data_bmfont;
-		import_font_data_bmfont.instantiate();
-		ResourceFormatImporter::get_singleton()->add_importer(import_font_data_bmfont);
-
-		Ref<ResourceImporterImageFont> import_font_data_image;
-		import_font_data_image.instantiate();
-		ResourceFormatImporter::get_singleton()->add_importer(import_font_data_image);
-
-		Ref<ResourceImporterCSVTranslation> import_csv_translation;
-		import_csv_translation.instantiate();
-		ResourceFormatImporter::get_singleton()->add_importer(import_csv_translation);
-
-		Ref<ResourceImporterWAV> import_wav;
-		import_wav.instantiate();
-		ResourceFormatImporter::get_singleton()->add_importer(import_wav);
-
-		Ref<ResourceImporterShaderFile> import_shader_file;
-		import_shader_file.instantiate();
-		ResourceFormatImporter::get_singleton()->add_importer(import_shader_file);
-
-		Ref<ResourceImporterOBJ> import_obj;
-		import_obj.instantiate();
-		ResourceFormatImporter::get_singleton()->add_importer(import_obj);
-
-		Ref<ResourceImporterScene> import_model_as_scene;
-		import_model_as_scene.instantiate("PackedScene");
-		ResourceFormatImporter::get_singleton()->add_importer(import_model_as_scene);
-
-		Ref<ResourceImporterScene> import_model_as_animation;
-		import_model_as_animation.instantiate("AnimationLibrary");
-		ResourceFormatImporter::get_singleton()->add_importer(import_model_as_animation);
-
-		Ref<ResourceImporterScene> import_scene_as_mesh_library = memnew(ResourceImporterScene("MeshLibrary"));
-		ResourceFormatImporter::get_singleton()->add_importer(import_scene_as_mesh_library);
-
-		Ref<ResourceImporterScene> import_scene_as_single_mesh = memnew(ResourceImporterScene("ArrayMesh"));
-		ResourceFormatImporter::get_singleton()->add_importer(import_scene_as_single_mesh);
-
-		{
-			Ref<EditorSceneFormatImporterCollada> import_collada;
-			import_collada.instantiate();
-			ResourceImporterScene::add_scene_importer(import_collada);
-
-			Ref<EditorOBJImporter> import_obj2;
-			import_obj2.instantiate();
-			ResourceImporterScene::add_scene_importer(import_obj2);
-
-			Ref<EditorSceneFormatImporterESCN> import_escn;
-			import_escn.instantiate();
-			ResourceImporterScene::add_scene_importer(import_escn);
-		}
-
-		Ref<ResourceImporterBitMap> import_bitmap;
-		import_bitmap.instantiate();
-		ResourceFormatImporter::get_singleton()->add_importer(import_bitmap);
-	}
+	// Register importers at the beginning, so dialogs are created with the right extensions.
+	register_importers();
 
 	{
 		Ref<EditorInspectorDefaultPlugin> eidp;
@@ -9748,40 +9755,7 @@ EditorNode::EditorNode() {
 	editor_plugins_force_over = memnew(EditorPluginList);
 	editor_plugins_force_input_forwarding = memnew(EditorPluginList);
 
-	Ref<GDExtensionExportPlugin> gdextension_export_plugin;
-	gdextension_export_plugin.instantiate();
-
-	EditorExport::get_singleton()->add_export_plugin(gdextension_export_plugin);
-
-	Ref<DedicatedServerExportPlugin> dedicated_server_export_plugin;
-	dedicated_server_export_plugin.instantiate();
-
-	EditorExport::get_singleton()->add_export_plugin(dedicated_server_export_plugin);
-
-#ifdef RD_ENABLED
-	Ref<ShaderBakerExportPlugin> shader_baker_export_plugin;
-	shader_baker_export_plugin.instantiate();
-
-#ifdef VULKAN_ENABLED
-	Ref<ShaderBakerExportPluginPlatformVulkan> shader_baker_export_plugin_platform_vulkan;
-	shader_baker_export_plugin_platform_vulkan.instantiate();
-	shader_baker_export_plugin->add_platform(shader_baker_export_plugin_platform_vulkan);
-#endif
-
-#ifdef D3D12_ENABLED
-	Ref<ShaderBakerExportPluginPlatformD3D12> shader_baker_export_plugin_platform_d3d12;
-	shader_baker_export_plugin_platform_d3d12.instantiate();
-	shader_baker_export_plugin->add_platform(shader_baker_export_plugin_platform_d3d12);
-#endif
-
-#ifdef METAL_ENABLED
-	Ref<ShaderBakerExportPluginPlatformMetal> shader_baker_export_plugin_platform_metal;
-	shader_baker_export_plugin_platform_metal.instantiate();
-	shader_baker_export_plugin->add_platform(shader_baker_export_plugin_platform_metal);
-#endif
-
-	EditorExport::get_singleton()->add_export_plugin(shader_baker_export_plugin);
-#endif // RD_ENABLED
+	register_export_plugins();
 
 	Ref<PackedSceneEditorTranslationParserPlugin> packed_scene_translation_parser_plugin;
 	packed_scene_translation_parser_plugin.instantiate();

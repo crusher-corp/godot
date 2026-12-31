@@ -427,24 +427,30 @@ void ResourceImporterScene::_pre_fix_global(Node *p_scene, const HashMap<StringN
 }
 
 static bool _teststr(const String &p_what, const String &p_str) {
-	String what = p_what;
+	// Called several times for every node and every animation track, so it makes no copies.
+	const char32_t *what = p_what.get_data();
+	int length = p_what.length();
 
-	// Remove trailing spaces and numbers, some apps like blender add ".number" to duplicates
+	// Skip trailing spaces and numbers, some apps like blender add ".number" to duplicates
 	// (dot is replaced with _ as invalid character) so also compensate for this.
-	while (what.length() && (is_digit(what[what.length() - 1]) || what[what.length() - 1] <= 32 || what[what.length() - 1] == '_')) {
-		what = what.substr(0, what.length() - 1);
+	while (length && (is_digit(what[length - 1]) || what[length - 1] <= 32 || what[length - 1] == '_')) {
+		length--;
 	}
 
-	if (what.containsn("$" + p_str)) { // Blender and other stuff.
+	if (p_what.find_char('$') != -1 && p_what.substr(0, length).containsn("$" + p_str)) { // Blender and other stuff.
 		return true;
 	}
-	if (what.to_lower().ends_with("-" + p_str)) { //collada only supports "_" and "-" besides letters
-		return true;
+
+	const int start = length - p_str.length();
+	if (start < 1 || (what[start - 1] != '-' && what[start - 1] != '_')) { //collada only supports "_" and "-" besides letters
+		return false;
 	}
-	if (what.to_lower().ends_with("_" + p_str)) { //collada only supports "_" and "-" besides letters
-		return true;
+	for (int i = 0; i < p_str.length(); i++) {
+		if (String::char_lowercase(what[start + i]) != p_str[i]) {
+			return false;
+		}
 	}
-	return false;
+	return true;
 }
 
 static String _fixstr(const String &p_what, const String &p_str) {
@@ -584,7 +590,45 @@ void _rescale_skin(Vector3 p_scale, Ref<Skin> p_skin) {
 	}
 }
 
+// Holds back the "changed" signal of animations while many keys are edited, then sends it once per animation.
+// Without this, every single key edit makes the animation player rebuild its caches.
+class AnimationChangeBatch {
+	LocalVector<Ref<Animation>> animations;
+
+	void _add(const Ref<Animation> &p_animation) {
+		if (p_animation.is_valid() && !p_animation->is_blocking_signals()) {
+			p_animation->set_block_signals(true);
+			animations.push_back(p_animation);
+		}
+	}
+
+public:
+	explicit AnimationChangeBatch(const Ref<Animation> &p_animation) {
+		_add(p_animation);
+	}
+
+	explicit AnimationChangeBatch(Node *p_root) {
+		const TypedArray<Node> players = p_root->find_children("*", "AnimationPlayer", true, false);
+		for (int i = 0; i < players.size(); i++) {
+			AnimationPlayer *player = Object::cast_to<AnimationPlayer>(players[i]);
+			LocalVector<StringName> names;
+			player->get_animation_list(&names);
+			for (const StringName &name : names) {
+				_add(player->get_animation(name));
+			}
+		}
+	}
+
+	~AnimationChangeBatch() {
+		for (const Ref<Animation> &animation : animations) {
+			animation->set_block_signals(false);
+			animation->emit_changed();
+		}
+	}
+};
+
 void _rescale_animation(Vector3 p_scale, Ref<Animation> p_animation) {
+	AnimationChangeBatch batch(p_animation);
 	for (int track_idx = 0; track_idx < p_animation->get_track_count(); track_idx++) {
 		if (p_animation->track_get_type(track_idx) == Animation::TYPE_POSITION_3D) {
 			for (int key_idx = 0; key_idx < p_animation->track_get_key_count(track_idx); key_idx++) {
@@ -1604,7 +1648,13 @@ Node *ResourceImporterScene::_post_fix_node(Node *p_node, Node *p_root, HashMap<
 
 		ObjectID node_id = p_node->get_instance_id();
 		for (int i = 0; i < post_importer_plugins.size(); i++) {
-			post_importer_plugins.write[i]->internal_process(EditorScenePostImportPlugin::INTERNAL_IMPORT_CATEGORY_SKELETON_3D_NODE, p_root, p_node, Ref<Resource>(), node_settings);
+			if (post_importer_plugins[i]->can_process_threaded()) {
+				// Built in, edits animations key by key and does not rely on the signals.
+				AnimationChangeBatch batch(p_root);
+				post_importer_plugins.write[i]->internal_process(EditorScenePostImportPlugin::INTERNAL_IMPORT_CATEGORY_SKELETON_3D_NODE, p_root, p_node, Ref<Resource>(), node_settings);
+			} else {
+				post_importer_plugins.write[i]->internal_process(EditorScenePostImportPlugin::INTERNAL_IMPORT_CATEGORY_SKELETON_3D_NODE, p_root, p_node, Ref<Resource>(), node_settings);
+			}
 			if (ObjectDB::get_instance(node_id) == nullptr) { //may have been erased, so do not continue
 				break;
 			}
@@ -1999,8 +2049,10 @@ Ref<Animation> ResourceImporterScene::_save_animation_to_file(Ref<Animation> ani
 
 	ERR_FAIL_COND_V_MSG(err != OK, anim, "Saving of animation failed: " + res_path);
 	if (p_save_to_path.begins_with("uid://")) {
-		// slow
-		ResourceSaver::set_uid(res_path, ResourceUID::get_singleton()->text_to_id(p_save_to_path));
+		const ResourceUID::ID uid = ResourceUID::get_singleton()->text_to_id(p_save_to_path);
+		if (ResourceLoader::get_resource_uid(res_path) != uid) { // Setting it writes the whole file again.
+			ResourceSaver::set_uid(res_path, uid);
+		}
 	}
 	return anim;
 }
@@ -2926,8 +2978,10 @@ Node *ResourceImporterScene::_generate_meshes(Node *p_node, const Dictionary &p_
 						WARN_PRINT(vformat("Failed to save mesh %s to '%s'.", mesh->get_name(), save_res_path));
 					}
 					if (err == OK && save_to_file.begins_with("uid://")) {
-						// slow
-						ResourceSaver::set_uid(save_res_path, ResourceUID::get_singleton()->text_to_id(save_to_file));
+						const ResourceUID::ID uid = ResourceUID::get_singleton()->text_to_id(save_to_file);
+						if (ResourceLoader::get_resource_uid(save_res_path) != uid) { // Setting it writes the whole file again.
+							ResourceSaver::set_uid(save_res_path, uid);
+						}
 					}
 
 					mesh->set_path(save_res_path, true); //takeover existing, if needed
@@ -3545,7 +3599,9 @@ Error ResourceImporterScene::import(ResourceUID::ID p_source_id, const String &p
 		print_verbose("Saving scene to: " + p_save_path + ".scn");
 		err = ResourceSaver::save(packer, p_save_path + ".scn", flags); //do not take over, let the changed files reload themselves
 		ERR_FAIL_COND_V_MSG(err != OK, err, "Cannot save scene to file '" + p_save_path + ".scn'.");
-		EditorInterface::get_singleton()->make_scene_preview(p_source_file, scene, 1024);
+		if (EditorNode::get_singleton()) {
+			EditorInterface::get_singleton()->make_scene_preview(p_source_file, scene, 1024);
+		}
 	} else if (_scene_import_type == "ArrayMesh") {
 		_save_scene_as_single_mesh(p_source_file, p_save_path, scene, p_options, flags);
 	} else if (_scene_import_type == "MeshLibrary") {
@@ -3612,6 +3668,24 @@ void ResourceImporterScene::get_scene_importer_extensions(List<String> *p_extens
 	for (Ref<EditorSceneFormatImporter> importer_elem : scene_importers) {
 		importer_elem->get_extensions(p_extensions);
 	}
+}
+
+bool ResourceImporterScene::can_import_extension_threaded(const String &p_extension) {
+	for (const Ref<EditorScenePostImportPlugin> &plugin : post_importer_plugins) {
+		if (!plugin->can_process_threaded()) {
+			return false;
+		}
+	}
+	for (const Ref<EditorSceneFormatImporter> &importer : scene_importers) {
+		List<String> extensions;
+		importer->get_extensions(&extensions);
+		for (const String &extension : extensions) {
+			if (extension.to_lower() == p_extension) {
+				return importer->can_import_threaded(); // The first match does the import.
+			}
+		}
+	}
+	return false;
 }
 
 ///////////////////////////////////////

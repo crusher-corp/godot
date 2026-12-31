@@ -32,11 +32,17 @@
 
 #if defined(UNIX_ENABLED)
 
+#include "core/config/project_settings.h"
+#include "core/io/file_access.h"
+#include "core/io/file_access_pack.h"
 #include "core/os/os.h"
 #include "core/string/print_string.h"
 #include "core/templates/list.h"
 
 #include <fcntl.h>
+#ifdef __linux__
+#include <linux/fs.h>
+#endif
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #ifdef __linux__
@@ -429,6 +435,66 @@ Error DirAccessUnix::rename(String p_path, String p_new_path) {
 		return (res == 0) ? OK : FAILED;
 	}
 }
+
+#ifdef __linux__
+// Makes a file that shares its data with another one, which takes no time, on file systems that can (Btrfs, XFS).
+static bool _clone_file(const CharString &p_from, const CharString &p_to) {
+	struct stat from_stat = {};
+	struct stat to_stat = {};
+	const bool replace = lstat(p_to.get_data(), &to_stat) == 0;
+	if (replace && !S_ISREG(to_stat.st_mode)) {
+		return false;
+	}
+
+	const int from = open(p_from.get_data(), O_RDONLY | O_CLOEXEC);
+	if (from < 0) {
+		return false;
+	}
+	if (fstat(from, &from_stat) != 0 || !S_ISREG(from_stat.st_mode)) {
+		close(from);
+		return false;
+	}
+
+	// The target is only replaced once the new file is complete.
+	const CharString temp = (String::utf8(p_to.get_data()) + "-clone" + itos(OS::get_singleton()->get_process_id())).utf8();
+	const int to = open(temp.get_data(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+	if (to < 0) {
+		close(from);
+		return false;
+	}
+	bool cloned = ioctl(to, FICLONE, from) == 0 && (!replace || fchmod(to, to_stat.st_mode & 07777) == 0);
+	cloned = close(to) == 0 && cloned;
+	close(from);
+	cloned = cloned && ::rename(temp.get_data(), p_to.get_data()) == 0;
+	if (!cloned) {
+		::unlink(temp.get_data());
+	}
+	return cloned;
+}
+
+// Gives the real path of a file, or nothing when it has none, such as a file inside a pack.
+static CharString _get_clone_path(const String &p_path) {
+	String path = p_path;
+	if (path.begins_with("res://") || path.begins_with("user://")) {
+		if (!ProjectSettings::get_singleton() || (PackedData::get_singleton() && PackedData::get_singleton()->has_path(path))) {
+			return CharString();
+		}
+		path = ProjectSettings::get_singleton()->globalize_path(path);
+	}
+	return path.begins_with("/") ? path.utf8() : CharString();
+}
+
+Error DirAccessUnix::copy(const String &p_from, const String &p_to, int p_chmod_flags) {
+	if (p_from != p_to) {
+		const CharString from = _get_clone_path(p_from);
+		const CharString to = _get_clone_path(p_to);
+		if (from.length() > 0 && to.length() > 0 && _clone_file(from, to)) {
+			return p_chmod_flags == -1 ? OK : FileAccess::set_unix_permissions(p_to, p_chmod_flags);
+		}
+	}
+	return DirAccess::copy(p_from, p_to, p_chmod_flags);
+}
+#endif
 
 Error DirAccessUnix::remove(String p_path) {
 	if (p_path.is_relative_path()) {

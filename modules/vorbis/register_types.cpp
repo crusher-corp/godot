@@ -43,11 +43,13 @@
 
 #include "modules/vorbis/editor/audio_stream_ogg_vorbis_editor_plugin.h"
 
-static void _editor_init() {
+static void _register_importers() {
 	Ref<ResourceImporterOggVorbis> ogg_vorbis_importer;
 	ogg_vorbis_importer.instantiate();
 	ResourceFormatImporter::get_singleton()->add_importer(ogg_vorbis_importer);
+}
 
+static void _editor_init() {
 	Ref<EditorInspectorPluginAudioStreamOggVorbis> plugin;
 	plugin.instantiate();
 	EditorInspector::add_inspector_plugin(plugin);
@@ -64,6 +66,7 @@ void initialize_vorbis_module(ModuleInitializationLevel p_level) {
 	if (p_level == MODULE_INITIALIZATION_LEVEL_EDITOR) {
 		GDREGISTER_CLASS(ResourceImporterOggVorbis);
 
+		EditorNode::add_importer_callback(_register_importers);
 		EditorNode::add_init_callback(_editor_init);
 	}
 #endif

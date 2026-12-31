@@ -57,7 +57,7 @@
 #include "editor/editor_node.h"
 #include "editor/settings/editor_settings.h"
 
-static void _editor_init() {
+static void _register_importers() {
 	Ref<EditorSceneFormatImporterGLTF> import_gltf;
 	import_gltf.instantiate();
 	ResourceImporterScene::add_scene_importer(import_gltf);
@@ -93,7 +93,12 @@ static void _editor_init() {
 		Ref<EditorSceneFormatImporterBlend> importer;
 		importer.instantiate();
 		ResourceImporterScene::add_scene_importer(importer);
+	}
+}
 
+static void _editor_init() {
+	bool blend_enabled = GLOBAL_GET("filesystem/import/blender/enabled");
+	if (blend_enabled) {
 		Ref<EditorFileSystemImportFormatSupportQueryBlend> blend_import_query;
 		blend_import_query.instantiate();
 		EditorFileSystem::get_singleton()->add_import_format_support_query(blend_import_query);
@@ -157,6 +162,7 @@ void initialize_gltf_module(ModuleInitializationLevel p_level) {
 		GLOBAL_DEF_RST("filesystem/import/blender/enabled.android", false);
 		GLOBAL_DEF_RST("filesystem/import/blender/enabled.web", false);
 
+		EditorNode::add_importer_callback(_register_importers);
 		EditorNode::add_init_callback(_editor_init);
 	}
 #endif // TOOLS_ENABLED

@@ -108,3 +108,7 @@ void EditorSceneFormatImporterUFBX::handle_compatibility_options(HashMap<StringN
 		p_import_params["fbx/importer"] = EditorSceneFormatImporterUFBX::FBX_IMPORTER_FBX2GLTF;
 	}
 }
+
+bool EditorSceneFormatImporterUFBX::can_import_threaded() const {
+	return !GLTFDocument::has_custom_gltf_document_extension();
+}

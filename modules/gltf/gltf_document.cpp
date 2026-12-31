@@ -6993,6 +6993,23 @@ Vector<Ref<GLTFDocumentExtension>> GLTFDocument::get_all_gltf_document_extension
 	return all_document_extensions;
 }
 
+bool GLTFDocument::has_custom_gltf_document_extension() {
+	MutexLock lock(all_document_extensions_mutex);
+	for (const Ref<GLTFDocumentExtension> &extension : all_document_extensions) {
+		if (extension->get_script_instance()) {
+			return true;
+		}
+		const StringName class_name = extension->get_class_name();
+		if (ClassDB::class_exists(class_name)) { // Most of the built-in ones aren't registered.
+			const ClassDB::APIType api = ClassDB::get_api_type(class_name);
+			if (api == ClassDB::API_EXTENSION || api == ClassDB::API_EDITOR_EXTENSION) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
 Vector<String> GLTFDocument::get_supported_gltf_extensions() {
 	HashSet<String> set = get_supported_gltf_extensions_hashset();
 	Vector<String> vec;

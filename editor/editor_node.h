@@ -34,6 +34,7 @@
 #include "core/os/process_id.h"
 #include "core/templates/safe_refcount.h"
 #include "editor/editor_data.h"
+#include "editor/export/editor_export_runner.h"
 #include "editor/plugins/editor_plugin.h"
 #include "editor/settings/editor_folding.h"
 #include "servers/display/display_server_enums.h"
@@ -253,15 +254,7 @@ private:
 		MAX_BUILD_CALLBACKS = 128,
 	};
 
-	struct ExportDefer {
-		String preset;
-		String path;
-		bool debug = false;
-		bool pack_only = false;
-		bool android_build_template = false;
-		bool patch = false;
-		Vector<String> patches;
-	} export_defer;
+	EditorExportRunner::Request export_defer;
 
 	static EditorNode *singleton;
 
@@ -519,6 +512,8 @@ private:
 	static int build_callback_count;
 	static int plugin_init_callback_count;
 	static Vector<EditorNodeInitCallback> _init_callbacks;
+	static Vector<EditorNodeInitCallback> _importer_callbacks;
+	static Vector<EditorNodeInitCallback> _export_plugin_callbacks;
 
 	String _get_system_info() const;
 
@@ -774,7 +769,7 @@ public:
 	static EditorNode *get_singleton() { return singleton; }
 
 	static EditorLog *get_log() { return singleton->log; }
-	static EditorData &get_editor_data() { return singleton->editor_data; }
+	static EditorData &get_editor_data() { return singleton ? singleton->editor_data : EditorExportRunner::get_editor_data(); }
 	static EditorFolding &get_editor_folding() { return singleton->editor_folding; }
 
 	static EditorTitleBar *get_title_bar() { return singleton->title_bar; }
@@ -810,6 +805,14 @@ public:
 
 	static void add_plugin_init_callback(EditorPluginInitializeCallback p_callback);
 	static void add_init_callback(EditorNodeInitCallback p_callback) { _init_callbacks.push_back(p_callback); }
+	// These also run for exports without the editor interface, so the callbacks can't use `EditorNode`.
+	static void add_importer_callback(EditorNodeInitCallback p_callback) { _importer_callbacks.push_back(p_callback); }
+	static void add_export_plugin_callback(EditorNodeInitCallback p_callback) { _export_plugin_callbacks.push_back(p_callback); }
+
+	// Parts of the editor startup shared with `EditorExportRunner`.
+	static void init_resource_state();
+	static void register_importers();
+	static void register_export_plugins();
 	static void add_build_callback(EditorBuildCallback p_callback);
 
 	static bool immediate_confirmation_dialog(const String &p_text, const String &p_ok_text = TTRC("OK"), const String &p_cancel_text = TTRC("Cancel"), uint32_t p_wrap_width = 0);
@@ -1002,7 +1005,7 @@ public:
 
 	void _copy_warning(const String &p_str);
 
-	Error export_preset(const String &p_preset, const String &p_path, bool p_debug, bool p_pack_only, bool p_android_build_template, bool p_patch, const Vector<String> &p_patches);
+	void export_preset(const EditorExportRunner::Request &p_request);
 	bool is_project_exporting() const;
 
 	Control *get_gui_base() { return gui_base; }

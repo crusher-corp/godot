@@ -44,7 +44,9 @@
 #include "core/variant/variant_parser.h"
 #include "editor/doc/editor_help.h"
 #include "editor/editor_node.h"
+#include "editor/export/editor_export_runner.h"
 #include "editor/file_system/editor_paths.h"
+#include "editor/import/3d/resource_importer_scene.h"
 #include "editor/inspector/editor_resource_preview.h"
 #include "editor/script/script_editor_plugin.h"
 #include "editor/settings/editor_settings.h"
@@ -52,6 +54,7 @@
 #include "scene/main/scene_tree.h"
 #include "scene/resources/packed_scene.h"
 #include "servers/display/display_server.h"
+#include "servers/rendering/rendering_server.h"
 
 EditorFileSystem *EditorFileSystem::singleton = nullptr;
 int EditorFileSystem::nb_files_total = 0;
@@ -346,15 +349,24 @@ void EditorFileSystem::_first_scan_filesystem() {
 	// At this point, a restart of the editor should not be needed so we don't use the return value.
 	ep.step(TTR("Verifying GDExtensions..."), 2, true);
 	GDExtensionManager::get_singleton()->ensure_extensions_loaded(extensions);
+	if (!EditorNode::get_singleton()) {
+		EditorExportRunner::add_extension_importers();
+	}
 
 	// Now that all the global class names should be loaded, create autoloads and plugins.
 	// This is done after loading the global class names because autoloads and plugins can use
 	// global class names.
 	ep.step(TTR("Creating autoload scripts..."), 3, true);
-	ProjectSettingsEditor::get_singleton()->init_autoloads();
+	if (EditorNode::get_singleton()) {
+		ProjectSettingsEditor::get_singleton()->init_autoloads();
+	} else {
+		EditorExportRunner::init_autoload_names();
+	}
 
 	ep.step(TTR("Initializing plugins..."), 4, true);
-	EditorNode::get_singleton()->init_plugins();
+	if (EditorNode::get_singleton()) {
+		EditorNode::get_singleton()->init_plugins();
+	}
 
 	ep.step(TTR("Starting file scan..."), 5, true);
 }
@@ -849,6 +861,111 @@ bool EditorFileSystem::_scan_import_support(const Vector<String> &reimports) {
 	return false;
 }
 
+// An import script can use anything in the editor, but most only change the scene they are given.
+// Looks through the script and all project scripts it mentions, and says no when it can't tell.
+static bool _is_import_script_plain(const String &p_source_file, const String &p_script) {
+	String script_path = ResourceUID::ensure_path(p_script);
+	if (script_path.is_relative_path()) {
+		script_path = p_source_file.get_base_dir().path_join(script_path);
+	}
+
+	LocalVector<String> paths;
+	paths.push_back(script_path);
+	for (uint32_t i = 0; i < paths.size(); i++) {
+		const String path = paths[i];
+		if (path.get_extension().to_lower() != "gd") {
+			return false;
+		}
+		Error err = OK;
+		const String source = FileAccess::get_file_as_string(path, &err);
+		if (err != OK) {
+			return false;
+		}
+
+		String text;
+		for (const String &line : source.split("\n")) {
+			if (!line.strip_edges(true, false).begins_with("#")) {
+				text += line.replace("EditorScenePostImport", "") + "\n";
+			}
+		}
+		if (text.contains("Editor")) {
+			return false;
+		}
+
+		// Scripts used by path have to be named in full.
+		const Vector<String> parts = text.replace("'", "\"").split("\"");
+		for (const String &part : parts) {
+			String used = part;
+			if (part.begins_with("uid://")) {
+				used = ResourceUID::ensure_path(part);
+				if (used.is_empty() || used.begins_with("uid://")) {
+					return false;
+				}
+			}
+			if (used.get_extension().to_lower() != "gd") {
+				continue;
+			}
+			used = used.is_relative_path() ? path.get_base_dir().path_join(used).simplify_path() : used;
+			if (part.contains_char(' ') && !FileAccess::exists(used)) {
+				continue; // A message.
+			}
+			if (!paths.has(used)) {
+				paths.push_back(used);
+			}
+		}
+
+		for (int from = 0; from < text.length();) {
+			int to = from;
+			while (to < text.length() && is_unicode_identifier_continue(text[to])) {
+				to++;
+			}
+			if (to > from) {
+				const StringName word = text.substr(from, to - from);
+				if (ScriptServer::is_global_class(word) && !paths.has(ScriptServer::get_global_class_path(word))) {
+					paths.push_back(ScriptServer::get_global_class_path(word));
+				}
+			}
+			from = to + 1;
+		}
+	}
+	return true;
+}
+
+// Importers work on their own, only a few of them can ask for more.
+bool EditorFileSystem::_can_import_without_editor(const String &p_path, HashMap<String, bool> &r_plain_scripts) {
+	Ref<ResourceImporter> importer;
+	if (FileAccess::exists(p_path + ".import")) {
+		Ref<ConfigFile> config;
+		config.instantiate();
+		if (config->load(p_path + ".import") != OK || config->has_section_key("remap", "group_file")) {
+			return false;
+		}
+		const String importer_name = config->get_value("remap", "importer", "");
+		if (importer_name == "keep" || importer_name == "skip") {
+			return true;
+		}
+		const String script = config->get_value("params", "import_script/path", "");
+		if (!script.is_empty()) {
+			const String key = script.is_relative_path() ? p_path.get_base_dir().path_join(script) : script;
+			HashMap<String, bool>::Iterator E = r_plain_scripts.find(key);
+			if (!E) {
+				E = r_plain_scripts.insert(key, _is_import_script_plain(p_path, script));
+			}
+			if (!E->value) {
+				return false;
+			}
+		}
+		// The importer of a plugin that isn't loaded is missing here.
+		importer = ResourceFormatImporter::get_singleton()->get_importer_by_name(importer_name);
+	} else {
+		importer = ResourceFormatImporter::get_singleton()->get_importer_by_file(p_path);
+		if (importer.is_valid() && !String(Dictionary(ProjectSettings::get_singleton()->get_setting("importer_defaults/" + importer->get_importer_name(), Dictionary())).get("import_script/path", "")).is_empty()) {
+			return false;
+		}
+	}
+	return importer.is_valid() && importer->get_importer_name() != "texture_atlas" && p_path.get_extension().to_lower() != "blend";
+}
+
 bool EditorFileSystem::_update_scan_actions() {
 	if (updating_scan_actions) {
 		return false;
@@ -1031,7 +1148,28 @@ bool EditorFileSystem::_update_scan_actions() {
 
 	memdelete(ep);
 
-	if (_scan_extensions()) {
+	const bool extensions_need_restart = _scan_extensions();
+	bool imports_need_editor = false;
+	if (!EditorNode::get_singleton() && !reimports.is_empty()) {
+		imports_need_editor = EditorExportRunner::has_needed_extension_plugin();
+		HashMap<String, bool> plain_scripts;
+		for (const String &path : reimports) {
+			if (!_can_import_without_editor(path, plain_scripts)) {
+				print_verbose(vformat("The editor is needed to import \"%s\".", path));
+				imports_need_editor = true;
+				break;
+			}
+		}
+	}
+	if (!EditorNode::get_singleton() && (extensions_need_restart || imports_need_editor)) {
+		// Leave without saving the cache, so that the editor finds the same changes.
+		editor_required = true;
+		scan_actions.clear();
+		updating_scan_actions = false;
+		return true;
+	}
+
+	if (extensions_need_restart) {
 		//needs editor restart
 		//extensions also may provide filetypes to be imported, so they must run before importing
 		if (EditorNode::immediate_confirmation_dialog(TTR("Some extensions need the editor to restart to take effect."), first_scan ? TTR("Restart") : TTR("Save & Restart"), TTR("Continue"))) {
@@ -2173,6 +2311,9 @@ void EditorFileSystem::_update_file_icon_path(EditorFileSystemDirectory::FileInf
 }
 
 void EditorFileSystem::_update_files_icon_path(EditorFileSystemDirectory *edp) {
+	if (!EditorNode::get_singleton()) {
+		return; // Only the interface shows icons.
+	}
 	if (!edp) {
 		edp = filesystem;
 		file_icon_cache.clear();
@@ -2429,6 +2570,7 @@ void EditorFileSystem::update_files(const Vector<String> &p_script_paths) {
 	bool updated = false;
 	bool update_files_icon_cache = false;
 	Vector<EditorFileSystemDirectory::FileInfo *> files_to_update_icon_path;
+	MutexLock tree_lock(file_tree_mutex);
 	for (const String &file : p_script_paths) {
 		ERR_CONTINUE(file.is_empty());
 		EditorFileSystemDirectory *fs = nullptr;
@@ -2542,7 +2684,9 @@ void EditorFileSystem::update_files(const Vector<String> &p_script_paths) {
 			}
 
 			// Update preview
-			EditorResourcePreview::get_singleton()->check_for_invalidation(file);
+			if (EditorResourcePreview::get_singleton()) {
+				EditorResourcePreview::get_singleton()->check_for_invalidation(file);
+			}
 
 			if (ClassDB::is_parent_class(fi->type, SNAME("Script"))) {
 				_queue_update_script_class(file, ScriptClassInfoUpdate::from_file_info(fi));
@@ -2577,7 +2721,7 @@ void EditorFileSystem::update_files(const Vector<String> &p_script_paths) {
 				_update_file_icon_path(fi);
 			}
 		}
-		if (!is_scanning()) {
+		if (!is_scanning() && Thread::is_main_thread()) { // A threaded import does it once at the end.
 			_process_update_pending();
 		}
 		if (!filesystem_changed_queued.is_set()) {
@@ -2832,7 +2976,9 @@ Error EditorFileSystem::_reimport_group(const String &p_group_file, const Vector
 			}
 		}
 
-		EditorResourcePreview::get_singleton()->check_for_invalidation(file);
+		if (EditorResourcePreview::get_singleton()) {
+			EditorResourcePreview::get_singleton()->check_for_invalidation(file);
+		}
 	}
 
 	return err;
@@ -2845,6 +2991,7 @@ Error EditorFileSystem::_reimport_file(const String &p_file, const HashMap<Strin
 	EditorFileSystemDirectory *fs = nullptr;
 	int cpos = -1;
 	if (p_update_file_system) {
+		MutexLock tree_lock(file_tree_mutex);
 		bool found = _find_file(p_file, &fs, cpos);
 		ERR_FAIL_COND_V_MSG(!found, ERR_FILE_NOT_FOUND, vformat("Can't find file '%s' during file reimport.", p_file));
 	}
@@ -2906,6 +3053,8 @@ Error EditorFileSystem::_reimport_file(const String &p_file, const HashMap<Strin
 	if (importer_name == "keep" || importer_name == "skip") {
 		//keep files, do nothing.
 		if (p_update_file_system) {
+			MutexLock tree_lock(file_tree_mutex);
+			_find_file(p_file, &fs, cpos);
 			fs->files[cpos]->modified_time = FileAccess::get_modified_time(p_file);
 			fs->files[cpos]->import_modified_time = FileAccess::get_modified_time(p_file + ".import");
 			fs->files[cpos]->import_md5 = FileAccess::get_md5(p_file + ".import");
@@ -2913,7 +3062,9 @@ Error EditorFileSystem::_reimport_file(const String &p_file, const HashMap<Strin
 			fs->files[cpos]->deps.clear();
 			fs->files[cpos]->type = "";
 			fs->files[cpos]->import_valid = false;
-			EditorResourcePreview::get_singleton()->check_for_invalidation(p_file);
+			if (EditorResourcePreview::get_singleton()) {
+				EditorResourcePreview::get_singleton()->check_for_invalidation(p_file);
+			}
 		}
 		return OK;
 	}
@@ -3079,19 +3230,31 @@ Error EditorFileSystem::_reimport_file(const String &p_file, const HashMap<Strin
 	}
 
 	if (p_update_file_system) {
+		// Read everything before locking the tree.
+		const uint64_t modified_time = FileAccess::get_modified_time(p_file);
+		const uint64_t import_modified_time = FileAccess::get_modified_time(p_file + ".import");
+		const String import_md5 = FileAccess::get_md5(p_file + ".import");
+		const Vector<String> deps = _get_dependencies(p_file);
+		const String type = importer->get_resource_type();
+		const String resource_script_class = ResourceLoader::get_resource_script_class(p_file);
+		const bool import_valid = type == "TextFile" ? true : ResourceLoader::is_import_valid(p_file);
+
+		MutexLock tree_lock(file_tree_mutex);
+
 		// Update cpos, newly created files could've changed the index of the reimported p_file.
 		_find_file(p_file, &fs, cpos);
+		EditorFileSystemDirectory::FileInfo *fi = fs->files[cpos];
 
 		// Update modified times, to avoid reimport.
-		fs->files[cpos]->modified_time = FileAccess::get_modified_time(p_file);
-		fs->files[cpos]->import_modified_time = FileAccess::get_modified_time(p_file + ".import");
-		fs->files[cpos]->import_md5 = FileAccess::get_md5(p_file + ".import");
-		fs->files[cpos]->import_dest_paths = dest_paths;
-		fs->files[cpos]->deps = _get_dependencies(p_file);
-		fs->files[cpos]->type = importer->get_resource_type();
-		fs->files[cpos]->resource_script_class = ResourceLoader::get_resource_script_class(p_file);
-		fs->files[cpos]->uid = uid;
-		fs->files[cpos]->import_valid = fs->files[cpos]->type == "TextFile" ? true : ResourceLoader::is_import_valid(p_file);
+		fi->modified_time = modified_time;
+		fi->import_modified_time = import_modified_time;
+		fi->import_md5 = import_md5;
+		fi->import_dest_paths = dest_paths;
+		fi->deps = deps;
+		fi->type = type;
+		fi->resource_script_class = resource_script_class;
+		fi->uid = uid;
+		fi->import_valid = import_valid;
 	}
 
 	for (const String &path : gen_files) {
@@ -3118,7 +3281,9 @@ Error EditorFileSystem::_reimport_file(const String &p_file, const HashMap<Strin
 		}
 	}
 
-	EditorResourcePreview::get_singleton()->check_for_invalidation(p_file);
+	if (EditorResourcePreview::get_singleton()) {
+		EditorResourcePreview::get_singleton()->check_for_invalidation(p_file);
+	}
 
 	print_verbose(vformat("EditorFileSystem: \"%s\" import took %d ms.", p_file, OS::get_singleton()->get_ticks_msec() - start_time));
 
@@ -3277,6 +3442,40 @@ void EditorFileSystem::_reimport_thread(uint32_t p_index, ImportThreadData *p_im
 	p_import_data->imported_sem->post();
 }
 
+// Scenes are imported side by side only if nothing they do can meet another import: no scripts and no materials saved
+// next to the source. Files that meshes and animations are saved to are returned, as no two imports may share one.
+// The editor adds previews and dialogs, so it never does this.
+bool EditorFileSystem::_can_import_scene_threaded(const String &p_path, LocalVector<String> &r_saved_paths) {
+	if (EditorNode::get_singleton() || !ResourceImporterScene::can_import_extension_threaded(p_path.get_extension().to_lower())) {
+		return false;
+	}
+	if (!FileAccess::exists(p_path + ".import")) {
+		const Dictionary defaults = ProjectSettings::get_singleton()->get_setting("importer_defaults/scene", Dictionary());
+		return String(defaults.get("import_script/path", "")).is_empty() && int(defaults.get("materials/extract", 0)) == 0;
+	}
+	// These files get big, and are always written the same way.
+	const String text = FileAccess::get_file_as_string(p_path + ".import");
+	if ((!text.contains("\nimport_script/path=\"\"") && text.contains("\nimport_script/path=")) ||
+			(!text.contains("\nmaterials/extract=0") && text.contains("\nmaterials/extract="))) {
+		return false;
+	}
+
+	const String key = "save_to_file/path\": \"";
+	for (int from = text.find(key); from != -1; from = text.find(key, from)) {
+		from += key.length();
+		const String saved = text.substr(from, text.find_char('"', from) - from);
+		if (saved.is_empty()) {
+			continue;
+		}
+		const ResourceUID::ID uid = ResourceUID::get_singleton()->text_to_id(saved);
+		if (uid == ResourceUID::INVALID_ID || !ResourceUID::get_singleton()->has_id(uid)) {
+			return false; // The import has to work out the file first.
+		}
+		r_saved_paths.push_back(ResourceUID::get_singleton()->get_id_path(uid));
+	}
+	return true;
+}
+
 void EditorFileSystem::reimport_files(const Vector<String> &p_files) {
 	ERR_FAIL_COND_MSG(importing, "Attempted to call reimport_files() recursively, this is not allowed.");
 	importing = true;
@@ -3298,6 +3497,8 @@ void EditorFileSystem::reimport_files(const Vector<String> &p_files) {
 	Vector<ImportFile> reimport_files;
 
 	HashSet<String> groups_to_reimport;
+	HashMap<String, int> scene_names; // Scenes of one name extract their pictures to the same files.
+	HashMap<String, String> scene_saves; // Files that scenes save meshes and animations to, and the scene.
 
 	for (int i = 0; i < p_files.size(); i++) {
 		ep->step(TTR("Preparing files to reimport..."), i, false);
@@ -3327,6 +3528,22 @@ void EditorFileSystem::reimport_files(const Vector<String> &p_files) {
 			ImportFile ifile;
 			ifile.path = file;
 			ResourceFormatImporter::get_singleton()->get_import_order_threads_and_importer(file, ifile.order, ifile.threaded, ifile.importer);
+			if (ifile.importer == "scene" || ifile.importer == "animation_library") {
+				scene_names[file.get_basename()]++;
+				LocalVector<String> saved_paths;
+				ifile.threaded = _can_import_scene_threaded(file, saved_paths);
+				for (const String &saved_path : saved_paths) {
+					HashMap<String, String>::Iterator E = scene_saves.find(saved_path);
+					if (!E) {
+						scene_saves.insert(saved_path, file);
+					} else if (E->value != file) {
+						ifile.threaded = false; // Never at the same time as the threaded ones, so the first can stay one.
+					}
+				}
+			}
+			if (ifile.threaded) {
+				ifile.size = FileAccess::get_size(file);
+			}
 			reloads.push_back(file);
 			reimport_files.push_back(ifile);
 		}
@@ -3336,6 +3553,14 @@ void EditorFileSystem::reimport_files(const Vector<String> &p_files) {
 		int cpos = -1;
 		if (_find_file(file, &fs, cpos)) {
 			fs->files.write[cpos]->import_group_file = group_file;
+		}
+	}
+
+	for (int i = 0; i < reimport_files.size(); i++) {
+		ImportFile &ifile = reimport_files.write[i];
+		const int *same_name = scene_names.getptr(ifile.path.get_basename());
+		if (same_name && *same_name > 1 && (ifile.importer == "scene" || ifile.importer == "animation_library")) {
+			ifile.threaded = false;
 		}
 	}
 
@@ -3387,7 +3612,10 @@ void EditorFileSystem::reimport_files(const Vector<String> &p_files) {
 					tdata.imported_sem = &imported_sem;
 
 					int item_count = i - from + 1;
-					WorkerThreadPool::GroupID group_task = WorkerThreadPool::get_singleton()->add_template_group_task(this, &EditorFileSystem::_reimport_thread, &tdata, item_count, -1, false, vformat(TTR("Import resources of type: %s"), reimport_files[from].importer));
+					const bool importing_scenes = reimport_files[from].importer == "scene" || reimport_files[from].importer == "animation_library";
+					// Scenes wait for work of their own in the pool, so threads must be left for it. They also need a lot of memory.
+					const int max_tasks = importing_scenes ? MAX(1, WorkerThreadPool::get_singleton()->get_thread_count() / 2) : -1;
+					WorkerThreadPool::GroupID group_task = WorkerThreadPool::get_singleton()->add_template_group_task(this, &EditorFileSystem::_reimport_thread, &tdata, item_count, max_tasks, false, vformat(TTR("Import resources of type: %s"), reimport_files[from].importer));
 
 					int imported_count = 0;
 					while (imported_count < item_count) {
@@ -3396,6 +3624,9 @@ void EditorFileSystem::reimport_files(const Vector<String> &p_files) {
 							ep->step(file_name, from + imported_count, false);
 							if (imported_sem.try_wait()) {
 								break;
+							}
+							if (importing_scenes) {
+								RenderingServer::get_singleton()->sync(); // Answers what the imports ask of it.
 							}
 							OS::get_singleton()->delay_usec(1000);
 						}
