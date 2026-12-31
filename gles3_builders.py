@@ -2,7 +2,7 @@
 
 import os.path
 
-from methods import compress_buffer, format_buffer, generated_wrapper, print_error
+from methods import generated_shader_code, generated_wrapper, print_error
 
 
 class GLES3HeaderStruct:
@@ -249,12 +249,18 @@ def build_gles3_header(filename: str, shader: str) -> None:
         os.path.basename(shader).replace(".glsl", "").title().replace("_", "").replace(".", "") + "ShaderGLES3"
     )
 
+    declarations, setup_args = generated_shader_code(
+        filename, out_file_class, [header_data.vertex_lines, header_data.fragment_lines]
+    )
+
     with generated_wrapper(filename) as file:
         defspec = 0
         defvariant = ""
 
         file.write(f"""\
 #include "drivers/gles3/shader_gles3.h"
+
+{declarations}
 
 class {out_file_class} : public ShaderGLES3 {{
 public:
@@ -551,19 +557,10 @@ protected:
 		static const Feedback *_feedbacks = nullptr;
 """)
 
-        # Store the code of both stages in a single compressed buffer, as null-terminated strings.
-        vertex_code = "\n".join(header_data.vertex_lines).encode() + b"\n\0"
-        fragment_code = "\n".join(header_data.fragment_lines).encode() + b"\n\0"
-        buffer = vertex_code + fragment_code
-        compressed = compress_buffer(buffer)
-
         file.write(f"""\
-		static const uint8_t _code_compressed[] = {{
-			{format_buffer(compressed, 3)}
-		}};
-		const CharString _code = _decompress_code(_code_compressed, {len(compressed)}, {len(buffer)});
+		const CharString _code = _decompress_code({out_file_class}_code, {out_file_class}_code_info[0], {out_file_class}_code_info[1]);
 
-		_setup(_code.get_data(), _code.get_data() + {len(vertex_code)}, "{out_file_class}",
+		_setup({", ".join(setup_args)}, "{out_file_class}",
 				{len(header_data.uniforms)}, _uniform_strings, {len(header_data.ubos)}, _ubo_pairs,
 				{len(header_data.feedbacks)}, _feedbacks, {len(header_data.texunits)}, _texunit_pairs,
 				{len(header_data.specialization_names)}, _spec_pairs, {variant_count}, _variant_defines);

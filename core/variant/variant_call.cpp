@@ -1958,7 +1958,7 @@ StringName Variant::get_enum_for_enumeration(Variant::Type p_type, const StringN
 	VARARG_CLASS1(m_type, m_exposed_name, m_name, m_method, m_arg_type) \
 	register_builtin_compat_method<Method_##m_type##_##m_name>(sarray(m_arg_name), Vector<Variant>());
 
-static void _register_variant_builtin_methods_string() {
+_RUNS_ONCE_ static void _register_variant_builtin_methods_string() {
 	_VariantCall::variant_constants = memnew_arr_template<HashMap<StringName, Variant>>(Variant::VARIANT_MAX);
 	builtin_method_info = memnew_arr(BuiltinMethodMap, Variant::VARIANT_MAX);
 	builtin_method_names = memnew_arr(List<StringName>, Variant::VARIANT_MAX);
@@ -2101,7 +2101,7 @@ static void _register_variant_builtin_methods_string() {
 	bind_method(StringName, hash, sarray(), varray());
 }
 
-static void _register_variant_builtin_methods_math() {
+_RUNS_ONCE_ static void _register_variant_builtin_methods_math() {
 	/* Vector2 */
 
 	bind_method(Vector2, angle, sarray(), varray());
@@ -2406,7 +2406,7 @@ static void _register_variant_builtin_methods_math() {
 
 VARIANT_ENUM_CAST(ResourceDeepDuplicateMode);
 
-static void _register_variant_builtin_methods_misc() {
+_RUNS_ONCE_ static void _register_variant_builtin_methods_misc() {
 	/* RID */
 
 	bind_method(RID, is_valid, sarray(), varray());
@@ -2634,7 +2634,7 @@ static void _register_variant_builtin_methods_misc() {
 template <typename T>
 static constexpr auto vector_append_array = static_cast<void (Vector<T>::*)(const Vector<T> &)>(&Vector<T>::append_array);
 
-static void _register_variant_builtin_methods_array() {
+_RUNS_ONCE_ static void _register_variant_builtin_methods_array() {
 	/* Array */
 
 	bind_method(Array, size, sarray(), varray());
@@ -3043,7 +3043,7 @@ static void _register_variant_builtin_methods_array() {
 	bind_method(PackedVector4Array, erase, sarray("value"), varray());
 }
 
-static void _register_variant_builtin_constants() {
+_RUNS_ONCE_ static void _register_variant_builtin_constants() {
 	/* Register constants */
 
 	int ncc = Color::get_named_color_count();

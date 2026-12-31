@@ -40,5 +40,14 @@ String enum_qualified_name_to_class_info_name(const char *p_qualified_name) {
 	// Contains namespace. We only want the class and enum names.
 	return parts[parts.size() - 2] + "." + parts[parts.size() - 1];
 }
+
+PropertyInfo make_type_info(Variant::Type p_type) {
+	return PropertyInfo(p_type, String());
+}
+
+PropertyInfo make_enum_info(const char *p_qualified_name, uint32_t p_usage) {
+	return PropertyInfo(Variant::INT, String(), PROPERTY_HINT_NONE, String(), PROPERTY_USAGE_DEFAULT | p_usage,
+			enum_qualified_name_to_class_info_name(p_qualified_name));
+}
 } // namespace Internal
 } // namespace GodotTypeInfo

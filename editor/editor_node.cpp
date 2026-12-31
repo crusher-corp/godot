@@ -8723,7 +8723,7 @@ void EditorNode::register_export_plugins() {
 	}
 }
 
-EditorNode::EditorNode() {
+_RUNS_ONCE_ EditorNode::EditorNode() {
 	DEV_ASSERT(!singleton);
 	singleton = this;
 

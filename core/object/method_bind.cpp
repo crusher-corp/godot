@@ -44,6 +44,13 @@ uint32_t MethodBind::get_hash() const {
 	return mi.get_compatibility_hash();
 }
 
+#ifdef TOOLS_ENABLED
+bool MethodBind::_is_own_placeholder(const Object *p_object) const {
+	ERR_FAIL_COND_V_MSG(p_object->get_class_name() == get_instance_class(), true, vformat("Cannot call method bind '%s' on placeholder instance.", get_name()));
+	return false;
+}
+#endif // TOOLS_ENABLED
+
 PropertyInfo MethodBind::get_argument_info(int p_argument) const {
 	ERR_FAIL_INDEX_V(p_argument, get_argument_count(), PropertyInfo());
 

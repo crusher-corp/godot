@@ -151,8 +151,7 @@ template <typename T>
 struct VariantObjectClassChecker<const Ref<T> &> {
 	static _FORCE_INLINE_ bool check(const Variant &p_variant) {
 		Object *obj = p_variant;
-		const Ref<T> node = p_variant;
-		return node.ptr() || !obj;
+		return !obj || Object::cast_to<T>(p_variant.get_validated_object());
 	}
 };
 

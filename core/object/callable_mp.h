@@ -48,6 +48,8 @@ class CallableCustomMethodPointerBase : public CallableCustom {
 
 protected:
 	void _setup(const char *p_base_ptr, uint32_t p_ptr_size);
+	static ObjectID _get_living_id(uint64_t p_object_id);
+	static bool _can_call(uint64_t p_object_id);
 
 public:
 	virtual StringName get_method() const {
@@ -86,10 +88,7 @@ class CallableCustomMethodPointer : public CallableCustomMethodPointerBase {
 
 public:
 	virtual ObjectID get_object() const {
-		if (ObjectDB::get_instance(ObjectID(data.object_id)) == nullptr) {
-			return ObjectID();
-		}
-		return data.instance->get_instance_id();
+		return _get_living_id(data.object_id);
 	}
 
 	virtual int get_argument_count(bool &r_is_valid) const {
@@ -98,7 +97,9 @@ public:
 	}
 
 	virtual void call(const Variant **p_arguments, int p_argcount, Variant &r_return_value, Callable::CallError &r_call_error) const {
-		ERR_FAIL_NULL_MSG(ObjectDB::get_instance(ObjectID(data.object_id)), "Invalid Object id '" + uitos(data.object_id) + "', can't call method.");
+		if (unlikely(!_can_call(data.object_id))) {
+			return;
+		}
 		if constexpr (std::is_same<R, void>::value) {
 			call_with_variant_args(data.instance, data.method, p_arguments, p_argcount, r_call_error);
 		} else {
@@ -155,10 +156,7 @@ class CallableCustomMethodPointerC : public CallableCustomMethodPointerBase {
 
 public:
 	virtual ObjectID get_object() const override {
-		if (ObjectDB::get_instance(ObjectID(data.object_id)) == nullptr) {
-			return ObjectID();
-		}
-		return data.instance->get_instance_id();
+		return _get_living_id(data.object_id);
 	}
 
 	virtual int get_argument_count(bool &r_is_valid) const override {
@@ -167,7 +165,9 @@ public:
 	}
 
 	virtual void call(const Variant **p_arguments, int p_argcount, Variant &r_return_value, Callable::CallError &r_call_error) const override {
-		ERR_FAIL_NULL_MSG(ObjectDB::get_instance(ObjectID(data.object_id)), "Invalid Object id '" + uitos(data.object_id) + "', can't call method.");
+		if (unlikely(!_can_call(data.object_id))) {
+			return;
+		}
 		if constexpr (std::is_same<R, void>::value) {
 			call_with_variant_argsc(data.instance, data.method, p_arguments, p_argcount, r_call_error);
 		} else {

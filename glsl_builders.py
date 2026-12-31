@@ -2,7 +2,7 @@
 
 import os.path
 
-from methods import compress_buffer, format_buffer, generated_wrapper, print_error, to_raw_cstring
+from methods import generated_shader_code, generated_wrapper, print_error, to_raw_cstring
 
 
 class RDHeaderStruct:
@@ -202,28 +202,18 @@ def build_rd_header(filename: str, shader: str) -> None:
         setup_function = "setup"
         stages = [header_data.vertex_lines, header_data.fragment_lines, None]
 
-    # Store the code of all stages in a single compressed buffer, as null-terminated strings.
-    buffer = b""
-    setup_args = []
-    for lines in stages:
-        if lines is None:
-            setup_args.append("nullptr")
-        else:
-            setup_args.append(f"_code.get_data() + {len(buffer)}")
-            buffer += "\n".join(lines).encode() + b"\n\0"
-    compressed = compress_buffer(buffer)
+    declarations, setup_args = generated_shader_code(filename, class_name, stages)
 
     with generated_wrapper(filename) as file:
         file.write(f"""\
 #include "servers/rendering/renderer_rd/shader_rd.h"
 
+{declarations}
+
 class {class_name} : public ShaderRD {{
 public:
 	{class_name}() {{
-		static const uint8_t _code_compressed[] = {{
-			{format_buffer(compressed, 3)}
-		}};
-		const CharString _code = _decompress_code(_code_compressed, {len(compressed)}, {len(buffer)});
+		const CharString _code = _decompress_code({class_name}_code, {class_name}_code_info[0], {class_name}_code_info[1]);
 
 		{setup_function}({", ".join(setup_args)}, "{class_name}");
 	}}

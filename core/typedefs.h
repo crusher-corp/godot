@@ -127,6 +127,18 @@ static_assert(__cplusplus >= 201703L, "Minimum of C++17 required.");
 #endif
 #endif
 
+// For long functions that run once, when the editor starts: compiling them without
+// optimizations is many times faster. Games start faster with them optimized.
+#ifndef _RUNS_ONCE_
+#if defined(TOOLS_ENABLED) && defined(__clang__)
+#define _RUNS_ONCE_ __attribute__((optnone, noinline))
+#elif defined(TOOLS_ENABLED) && defined(__GNUC__)
+#define _RUNS_ONCE_ __attribute__((cold))
+#else
+#define _RUNS_ONCE_
+#endif
+#endif
+
 // In some cases [[nodiscard]] will get false positives,
 // we can prevent the warning in specific cases by preceding the call with a cast.
 #ifndef _ALLOW_DISCARD_

@@ -50,6 +50,9 @@ struct PtrToArg<char32_t> {
 	}
 };
 
+// Shared by all methods that are called with fewer or more arguments than they have. Returns false if it can't be called.
+bool add_default_arguments(const Variant **r_args, int p_count, const Variant **p_args, int p_argcount, const Vector<Variant> &p_default_values, Callable::CallError &r_error);
+
 template <typename T, typename... P, size_t... Is>
 void call_with_variant_args_helper(T *p_instance, void (T::*p_method)(P...), const Variant **p_args, Callable::CallError &r_error, IndexSequence<Is...>) {
 	r_error.error = Callable::CallError::CALL_OK;
@@ -174,32 +177,13 @@ void call_with_variant_args(T *p_instance, void (T::*p_method)(P...), const Vari
 
 template <typename T, typename... P>
 void call_with_variant_args_dv(T *p_instance, void (T::*p_method)(P...), const Variant **p_args, int p_argcount, Callable::CallError &r_error, const Vector<Variant> &p_default_values) {
-#ifdef DEBUG_ENABLED
-	if ((size_t)p_argcount > sizeof...(P)) {
-		r_error.error = Callable::CallError::CALL_ERROR_TOO_MANY_ARGUMENTS;
-		r_error.expected = sizeof...(P);
-		return;
-	}
-#endif // DEBUG_ENABLED
-
-	int32_t missing = (int32_t)sizeof...(P) - (int32_t)p_argcount;
-
-	int32_t dvs = p_default_values.size();
-#ifdef DEBUG_ENABLED
-	if (missing > dvs) {
-		r_error.error = Callable::CallError::CALL_ERROR_TOO_FEW_ARGUMENTS;
-		r_error.expected = sizeof...(P);
-		return;
-	}
-#endif // DEBUG_ENABLED
-
-	const Variant *args[sizeof...(P) == 0 ? 1 : sizeof...(P)]; //avoid zero sized array
-	for (int32_t i = 0; i < (int32_t)sizeof...(P); i++) {
-		if (i < p_argcount) {
-			args[i] = p_args[i];
-		} else {
-			args[i] = &p_default_values[i - p_argcount + (dvs - missing)];
+	const Variant **args = p_args;
+	const Variant *args_with_defaults[sizeof...(P) == 0 ? 1 : sizeof...(P)]; // Avoid zero sized array.
+	if (p_argcount != (int)sizeof...(P)) {
+		if (!add_default_arguments(args_with_defaults, sizeof...(P), p_args, p_argcount, p_default_values, r_error)) {
+			return;
 		}
+		args = args_with_defaults;
 	}
 
 	call_with_variant_args_helper(p_instance, p_method, args, r_error, BuildIndexSequence<sizeof...(P)>{});
@@ -225,32 +209,13 @@ void call_with_variant_argsc(T *p_instance, void (T::*p_method)(P...) const, con
 
 template <typename T, typename... P>
 void call_with_variant_argsc_dv(T *p_instance, void (T::*p_method)(P...) const, const Variant **p_args, int p_argcount, Callable::CallError &r_error, const Vector<Variant> &p_default_values) {
-#ifdef DEBUG_ENABLED
-	if ((size_t)p_argcount > sizeof...(P)) {
-		r_error.error = Callable::CallError::CALL_ERROR_TOO_MANY_ARGUMENTS;
-		r_error.expected = sizeof...(P);
-		return;
-	}
-#endif // DEBUG_ENABLED
-
-	int32_t missing = (int32_t)sizeof...(P) - (int32_t)p_argcount;
-
-	int32_t dvs = p_default_values.size();
-#ifdef DEBUG_ENABLED
-	if (missing > dvs) {
-		r_error.error = Callable::CallError::CALL_ERROR_TOO_FEW_ARGUMENTS;
-		r_error.expected = sizeof...(P);
-		return;
-	}
-#endif // DEBUG_ENABLED
-
-	const Variant *args[sizeof...(P) == 0 ? 1 : sizeof...(P)]; //avoid zero sized array
-	for (int32_t i = 0; i < (int32_t)sizeof...(P); i++) {
-		if (i < p_argcount) {
-			args[i] = p_args[i];
-		} else {
-			args[i] = &p_default_values[i - p_argcount + (dvs - missing)];
+	const Variant **args = p_args;
+	const Variant *args_with_defaults[sizeof...(P) == 0 ? 1 : sizeof...(P)]; // Avoid zero sized array.
+	if (p_argcount != (int)sizeof...(P)) {
+		if (!add_default_arguments(args_with_defaults, sizeof...(P), p_args, p_argcount, p_default_values, r_error)) {
+			return;
 		}
+		args = args_with_defaults;
 	}
 
 	call_with_variant_argsc_helper(p_instance, p_method, args, r_error, BuildIndexSequence<sizeof...(P)>{});
@@ -258,32 +223,13 @@ void call_with_variant_argsc_dv(T *p_instance, void (T::*p_method)(P...) const, 
 
 template <typename T, typename R, typename... P>
 void call_with_variant_args_ret_dv(T *p_instance, R (T::*p_method)(P...), const Variant **p_args, int p_argcount, Variant &r_ret, Callable::CallError &r_error, const Vector<Variant> &p_default_values) {
-#ifdef DEBUG_ENABLED
-	if ((size_t)p_argcount > sizeof...(P)) {
-		r_error.error = Callable::CallError::CALL_ERROR_TOO_MANY_ARGUMENTS;
-		r_error.expected = sizeof...(P);
-		return;
-	}
-#endif // DEBUG_ENABLED
-
-	int32_t missing = (int32_t)sizeof...(P) - (int32_t)p_argcount;
-
-	int32_t dvs = p_default_values.size();
-#ifdef DEBUG_ENABLED
-	if (missing > dvs) {
-		r_error.error = Callable::CallError::CALL_ERROR_TOO_FEW_ARGUMENTS;
-		r_error.expected = sizeof...(P);
-		return;
-	}
-#endif // DEBUG_ENABLED
-
-	const Variant *args[sizeof...(P) == 0 ? 1 : sizeof...(P)]; //avoid zero sized array
-	for (int32_t i = 0; i < (int32_t)sizeof...(P); i++) {
-		if (i < p_argcount) {
-			args[i] = p_args[i];
-		} else {
-			args[i] = &p_default_values[i - p_argcount + (dvs - missing)];
+	const Variant **args = p_args;
+	const Variant *args_with_defaults[sizeof...(P) == 0 ? 1 : sizeof...(P)]; // Avoid zero sized array.
+	if (p_argcount != (int)sizeof...(P)) {
+		if (!add_default_arguments(args_with_defaults, sizeof...(P), p_args, p_argcount, p_default_values, r_error)) {
+			return;
 		}
+		args = args_with_defaults;
 	}
 
 	call_with_variant_args_ret_helper(p_instance, p_method, args, r_ret, r_error, BuildIndexSequence<sizeof...(P)>{});
@@ -291,32 +237,13 @@ void call_with_variant_args_ret_dv(T *p_instance, R (T::*p_method)(P...), const 
 
 template <typename T, typename R, typename... P>
 void call_with_variant_args_retc_dv(T *p_instance, R (T::*p_method)(P...) const, const Variant **p_args, int p_argcount, Variant &r_ret, Callable::CallError &r_error, const Vector<Variant> &p_default_values) {
-#ifdef DEBUG_ENABLED
-	if ((size_t)p_argcount > sizeof...(P)) {
-		r_error.error = Callable::CallError::CALL_ERROR_TOO_MANY_ARGUMENTS;
-		r_error.expected = sizeof...(P);
-		return;
-	}
-#endif // DEBUG_ENABLED
-
-	int32_t missing = (int32_t)sizeof...(P) - (int32_t)p_argcount;
-
-	int32_t dvs = p_default_values.size();
-#ifdef DEBUG_ENABLED
-	if (missing > dvs) {
-		r_error.error = Callable::CallError::CALL_ERROR_TOO_FEW_ARGUMENTS;
-		r_error.expected = sizeof...(P);
-		return;
-	}
-#endif // DEBUG_ENABLED
-
-	const Variant *args[sizeof...(P) == 0 ? 1 : sizeof...(P)]; //avoid zero sized array
-	for (int32_t i = 0; i < (int32_t)sizeof...(P); i++) {
-		if (i < p_argcount) {
-			args[i] = p_args[i];
-		} else {
-			args[i] = &p_default_values[i - p_argcount + (dvs - missing)];
+	const Variant **args = p_args;
+	const Variant *args_with_defaults[sizeof...(P) == 0 ? 1 : sizeof...(P)]; // Avoid zero sized array.
+	if (p_argcount != (int)sizeof...(P)) {
+		if (!add_default_arguments(args_with_defaults, sizeof...(P), p_args, p_argcount, p_default_values, r_error)) {
+			return;
 		}
+		args = args_with_defaults;
 	}
 
 	call_with_variant_args_retc_helper(p_instance, p_method, args, r_ret, r_error, BuildIndexSequence<sizeof...(P)>{});
@@ -455,22 +382,14 @@ Variant::Type call_get_argument_type(int p_arg) {
 	return type;
 }
 
-template <typename Q>
-void call_get_argument_type_info_helper(int p_arg, int &r_index, PropertyInfo &r_info) {
-	if (p_arg == r_index) {
-		r_info = GetTypeInfo<Q>::get_class_info();
-	}
-	r_index++;
-}
-
 template <typename... P>
 void call_get_argument_type_info(int p_arg, PropertyInfo &r_info) {
-	int index = 0;
-	// I think rocket science is simpler than modern C++.
-	using expand_type = int[];
-	expand_type a{ 0, (call_get_argument_type_info_helper<P>(p_arg, index, r_info), 0)... };
-	(void)a; // Suppress (valid, but unavoidable) -Wunused-variable warning.
-	(void)index; // Suppress GCC warning.
+	if constexpr (sizeof...(P) > 0) {
+		static constexpr PropertyInfo (*get_infos[])() = { &GetTypeInfo<P>::get_class_info... };
+		if (p_arg >= 0 && p_arg < (int)sizeof...(P)) {
+			r_info = get_infos[p_arg]();
+		}
+	}
 }
 
 #ifdef DEBUG_ENABLED
@@ -631,32 +550,13 @@ void call_with_variant_args_retc_static_helper(T *p_instance, R (*p_method)(T *,
 
 template <typename T, typename R, typename... P>
 void call_with_variant_args_retc_static_helper_dv(T *p_instance, R (*p_method)(T *, P...), const Variant **p_args, int p_argcount, Variant &r_ret, const Vector<Variant> &p_default_values, Callable::CallError &r_error) {
-#ifdef DEBUG_ENABLED
-	if ((size_t)p_argcount > sizeof...(P)) {
-		r_error.error = Callable::CallError::CALL_ERROR_TOO_MANY_ARGUMENTS;
-		r_error.expected = sizeof...(P);
-		return;
-	}
-#endif // DEBUG_ENABLED
-
-	int32_t missing = (int32_t)sizeof...(P) - (int32_t)p_argcount;
-
-	int32_t dvs = p_default_values.size();
-#ifdef DEBUG_ENABLED
-	if (missing > dvs) {
-		r_error.error = Callable::CallError::CALL_ERROR_TOO_FEW_ARGUMENTS;
-		r_error.expected = sizeof...(P);
-		return;
-	}
-#endif // DEBUG_ENABLED
-
-	const Variant *args[sizeof...(P) == 0 ? 1 : sizeof...(P)]; //avoid zero sized array
-	for (int32_t i = 0; i < (int32_t)sizeof...(P); i++) {
-		if (i < p_argcount) {
-			args[i] = p_args[i];
-		} else {
-			args[i] = &p_default_values[i - p_argcount + (dvs - missing)];
+	const Variant **args = p_args;
+	const Variant *args_with_defaults[sizeof...(P) == 0 ? 1 : sizeof...(P)]; // Avoid zero sized array.
+	if (p_argcount != (int)sizeof...(P)) {
+		if (!add_default_arguments(args_with_defaults, sizeof...(P), p_args, p_argcount, p_default_values, r_error)) {
+			return;
 		}
+		args = args_with_defaults;
 	}
 
 	call_with_variant_args_retc_static_helper(p_instance, p_method, args, r_ret, r_error, BuildIndexSequence<sizeof...(P)>{});
@@ -677,32 +577,13 @@ void call_with_variant_args_static_helper(T *p_instance, void (*p_method)(T *, P
 
 template <typename T, typename... P>
 void call_with_variant_args_static_helper_dv(T *p_instance, void (*p_method)(T *, P...), const Variant **p_args, int p_argcount, const Vector<Variant> &p_default_values, Callable::CallError &r_error) {
-#ifdef DEBUG_ENABLED
-	if ((size_t)p_argcount > sizeof...(P)) {
-		r_error.error = Callable::CallError::CALL_ERROR_TOO_MANY_ARGUMENTS;
-		r_error.expected = sizeof...(P);
-		return;
-	}
-#endif // DEBUG_ENABLED
-
-	int32_t missing = (int32_t)sizeof...(P) - (int32_t)p_argcount;
-
-	int32_t dvs = p_default_values.size();
-#ifdef DEBUG_ENABLED
-	if (missing > dvs) {
-		r_error.error = Callable::CallError::CALL_ERROR_TOO_FEW_ARGUMENTS;
-		r_error.expected = sizeof...(P);
-		return;
-	}
-#endif // DEBUG_ENABLED
-
-	const Variant *args[sizeof...(P) == 0 ? 1 : sizeof...(P)]; //avoid zero sized array
-	for (int32_t i = 0; i < (int32_t)sizeof...(P); i++) {
-		if (i < p_argcount) {
-			args[i] = p_args[i];
-		} else {
-			args[i] = &p_default_values[i - p_argcount + (dvs - missing)];
+	const Variant **args = p_args;
+	const Variant *args_with_defaults[sizeof...(P) == 0 ? 1 : sizeof...(P)]; // Avoid zero sized array.
+	if (p_argcount != (int)sizeof...(P)) {
+		if (!add_default_arguments(args_with_defaults, sizeof...(P), p_args, p_argcount, p_default_values, r_error)) {
+			return;
 		}
+		args = args_with_defaults;
 	}
 
 	call_with_variant_args_static_helper(p_instance, p_method, args, r_error, BuildIndexSequence<sizeof...(P)>{});
@@ -710,32 +591,13 @@ void call_with_variant_args_static_helper_dv(T *p_instance, void (*p_method)(T *
 
 template <typename R, typename... P>
 void call_with_variant_args_static_ret_dv(R (*p_method)(P...), const Variant **p_args, int p_argcount, Variant &r_ret, Callable::CallError &r_error, const Vector<Variant> &p_default_values) {
-#ifdef DEBUG_ENABLED
-	if ((size_t)p_argcount > sizeof...(P)) {
-		r_error.error = Callable::CallError::CALL_ERROR_TOO_MANY_ARGUMENTS;
-		r_error.expected = sizeof...(P);
-		return;
-	}
-#endif // DEBUG_ENABLED
-
-	int32_t missing = (int32_t)sizeof...(P) - (int32_t)p_argcount;
-
-	int32_t dvs = p_default_values.size();
-#ifdef DEBUG_ENABLED
-	if (missing > dvs) {
-		r_error.error = Callable::CallError::CALL_ERROR_TOO_FEW_ARGUMENTS;
-		r_error.expected = sizeof...(P);
-		return;
-	}
-#endif // DEBUG_ENABLED
-
-	const Variant *args[sizeof...(P) == 0 ? 1 : sizeof...(P)]; //avoid zero sized array
-	for (int32_t i = 0; i < (int32_t)sizeof...(P); i++) {
-		if (i < p_argcount) {
-			args[i] = p_args[i];
-		} else {
-			args[i] = &p_default_values[i - p_argcount + (dvs - missing)];
+	const Variant **args = p_args;
+	const Variant *args_with_defaults[sizeof...(P) == 0 ? 1 : sizeof...(P)]; // Avoid zero sized array.
+	if (p_argcount != (int)sizeof...(P)) {
+		if (!add_default_arguments(args_with_defaults, sizeof...(P), p_args, p_argcount, p_default_values, r_error)) {
+			return;
 		}
+		args = args_with_defaults;
 	}
 
 	call_with_variant_args_static_ret(p_method, args, r_ret, r_error, BuildIndexSequence<sizeof...(P)>{});
@@ -743,32 +605,13 @@ void call_with_variant_args_static_ret_dv(R (*p_method)(P...), const Variant **p
 
 template <typename... P>
 void call_with_variant_args_static_dv(void (*p_method)(P...), const Variant **p_args, int p_argcount, Callable::CallError &r_error, const Vector<Variant> &p_default_values) {
-#ifdef DEBUG_ENABLED
-	if ((size_t)p_argcount > sizeof...(P)) {
-		r_error.error = Callable::CallError::CALL_ERROR_TOO_MANY_ARGUMENTS;
-		r_error.expected = sizeof...(P);
-		return;
-	}
-#endif // DEBUG_ENABLED
-
-	int32_t missing = (int32_t)sizeof...(P) - (int32_t)p_argcount;
-
-	int32_t dvs = p_default_values.size();
-#ifdef DEBUG_ENABLED
-	if (missing > dvs) {
-		r_error.error = Callable::CallError::CALL_ERROR_TOO_FEW_ARGUMENTS;
-		r_error.expected = sizeof...(P);
-		return;
-	}
-#endif // DEBUG_ENABLED
-
-	const Variant *args[sizeof...(P) == 0 ? 1 : sizeof...(P)]; //avoid zero sized array
-	for (int32_t i = 0; i < (int32_t)sizeof...(P); i++) {
-		if (i < p_argcount) {
-			args[i] = p_args[i];
-		} else {
-			args[i] = &p_default_values[i - p_argcount + (dvs - missing)];
+	const Variant **args = p_args;
+	const Variant *args_with_defaults[sizeof...(P) == 0 ? 1 : sizeof...(P)]; // Avoid zero sized array.
+	if (p_argcount != (int)sizeof...(P)) {
+		if (!add_default_arguments(args_with_defaults, sizeof...(P), p_args, p_argcount, p_default_values, r_error)) {
+			return;
 		}
+		args = args_with_defaults;
 	}
 
 	call_with_variant_args_static(p_method, args, r_error, BuildIndexSequence<sizeof...(P)>{});

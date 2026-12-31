@@ -21,6 +21,7 @@ if "RD_GLSL" in env["BUILDERS"]:
     # compile RD shader
     for glsl_file in glsl_files:
         env.RD_GLSL(glsl_file)
+        env.add_source_files(env.servers_sources, [glsl_file + ".gen.cpp"])
 
 SConscript("effects/SCsub")
 SConscript("environment/SCsub")

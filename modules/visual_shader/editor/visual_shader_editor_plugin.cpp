@@ -7827,7 +7827,7 @@ void VisualShaderEditor::register_editor() {
 	ScriptEditor::register_create_script_editor_function(create_editor);
 }
 
-VisualShaderEditor::VisualShaderEditor() {
+_RUNS_ONCE_ VisualShaderEditor::VisualShaderEditor() {
 	vs_editor_cache.instantiate();
 	vs_editor_cache->load(EditorPaths::get_singleton()->get_project_settings_dir().path_join("vs_editor_cache.cfg"));
 

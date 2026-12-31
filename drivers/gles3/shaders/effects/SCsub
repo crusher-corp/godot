@@ -16,3 +16,4 @@ if "GLES3_GLSL" in env["BUILDERS"]:
     # compile shaders
     for glsl_file in glsl_files:
         env.GLES3_GLSL(glsl_file)
+        env.add_source_files(env.drivers_sources, [glsl_file + ".gen.cpp"])

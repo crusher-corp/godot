@@ -16,3 +16,4 @@ if "RD_GLSL" in env["BUILDERS"]:
     # compile shaders
     for glsl_file in glsl_files:
         env.RD_GLSL(glsl_file)
+        env.add_source_files(env.servers_sources, [glsl_file + ".gen.cpp"])

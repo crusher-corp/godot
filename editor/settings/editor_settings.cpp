@@ -400,7 +400,7 @@ static LocalVector<String> _get_skipped_locales() {
 	return locales_to_skip;
 }
 
-void EditorSettings::_load_defaults(Ref<ConfigFile> p_extra_config) {
+_RUNS_ONCE_ void EditorSettings::_load_defaults(Ref<ConfigFile> p_extra_config) {
 	_THREAD_SAFE_METHOD_
 // Sets up the editor setting with a default value and hint PropertyInfo.
 #define EDITOR_SETTING(m_type, m_property_hint, m_name, m_default_value, m_hint_string) \

@@ -45,16 +45,18 @@ FUNC_PATH_KWARGS: list[tuple[Callable[..., None], str, dict[str, Any]]] = [
 def main() -> int:
     ret = 0
 
+    def read(path: str) -> bytes | None:
+        if not os.path.exists(path):
+            return None
+        with open(path, "rb") as file:
+            return file.read()
+
     for func, path, kwargs in FUNC_PATH_KWARGS:
-        if os.path.exists(out_path := os.path.abspath(path)):
-            with open(out_path, "rb") as file:
-                raw = file.read()
-            func(path, **kwargs)
-            with open(out_path, "rb") as file:
-                if raw != file.read():
-                    ret += 1
-        else:
-            func(path, **kwargs)
+        # Some builders write the code of the shader to a file of its own.
+        paths = [path, path.replace(".out", ".code.out")]
+        old = [read(path) for path in paths]
+        func(path, **kwargs)
+        if old != [read(path) for path in paths]:
             ret += 1
 
     return ret

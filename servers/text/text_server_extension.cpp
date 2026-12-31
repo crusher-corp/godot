@@ -32,7 +32,7 @@
 
 #include "core/object/class_db.h" // IWYU pragma: keep. `GDVIRTUAL_BIND` macro.
 
-void TextServerExtension::_bind_methods() {
+_RUNS_ONCE_ void TextServerExtension::_bind_methods() {
 	GDVIRTUAL_BIND(_has_feature, "feature");
 	GDVIRTUAL_BIND(_get_name);
 	GDVIRTUAL_BIND(_get_short_name);

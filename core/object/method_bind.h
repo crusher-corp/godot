@@ -60,6 +60,14 @@ protected:
 	virtual PropertyInfo _gen_argument_type_info(int p_arg) const = 0;
 	void _generate_argument_types(int p_count);
 
+#ifdef TOOLS_ENABLED
+	bool _is_own_placeholder(const Object *p_object) const;
+	// Prints an error if so. Every method has this check three times, so most of it is not in here.
+	_FORCE_INLINE_ bool _is_placeholder_call(const Object *p_object) const {
+		return unlikely(p_object && p_object->is_extension_placeholder()) && _is_own_placeholder(p_object);
+	}
+#endif // TOOLS_ENABLED
+
 	void set_argument_count(int p_count) { argument_count = p_count; }
 
 public:

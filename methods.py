@@ -1613,12 +1613,60 @@ def compress_buffer(buffer: bytes) -> bytes:
     return zlib.compress(buffer, zlib.Z_BEST_COMPRESSION)
 
 
+_BYTES_IN_STRING = [chr(i) if 32 <= i < 127 and chr(i) not in '"\\?' else f"\\{i:03o}" for i in range(256)]
+
+
 def format_buffer(buffer: bytes, indent: int = 0, width: int = 120) -> str:
+    # Clang reads a string about 20 times faster than a list of numbers, and GCC 4 times. That is over
+    # 10 seconds for the translations of the class reference. MSVC limits the size of a string.
+    # The array gets one more byte, the zero at the end of the string.
+    if len(buffer) > 65536 and os.name != "nt":
+        return '"' + "".join(map(_BYTES_IN_STRING.__getitem__, buffer)) + '"'
     return re.sub(
         f"(.{{{width - (indent * 4) - 6}}},) (?:, )?",
         r"\g<1>\n" + ("\t" * indent),
         ", ".join(map(str, buffer)),
     )
+
+
+def generated_shader_code(header_path: str, name: str, stages: list[list[str] | None]) -> tuple[str, list[str]]:
+    """
+    Writes the code of a shader to a source file next to its header, as compressed null-terminated strings.
+    Many files include the header, and it stays the same when only the code changes.
+    Returns the declarations for the header, and an expression for the start of each stage in `_code`.
+    """
+    buffer = b""
+    offsets: list[int] = []
+    expressions = []
+    for lines in stages:
+        if lines is None:
+            expressions.append("nullptr")
+        else:
+            expressions.append(f"_code.get_data() + {name}_code_info[{len(offsets) + 2}]")
+            offsets.append(len(buffer))
+            buffer += "\n".join(lines).encode() + b"\n\0"
+    compressed = compress_buffer(buffer)
+
+    root, extension = os.path.splitext(header_path)
+    with generated_wrapper(root + (".cpp" if extension == ".h" else f".code{extension}")) as file:
+        file.write(f"""\
+#include <cstdint>
+
+extern const uint8_t {name}_code[] = {{
+	{format_buffer(compressed, 1)}
+}};
+
+// Compressed size, size, and the start of each stage.
+extern const int {name}_code_info[] = {{ {", ".join(map(str, [len(compressed), len(buffer), *offsets]))} }};
+""")
+
+    declarations = f"extern const uint8_t {name}_code[];\nextern const int {name}_code_info[];"
+    return declarations, expressions
+
+
+def shader_code_emitter(target, source, env):
+    """Emitter for headers of shaders that have the code in a source file."""
+    return target + [item.dir.File(item.name.removesuffix(".h") + ".cpp") for item in target], source
 
 
 ############################################################

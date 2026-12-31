@@ -55,6 +55,12 @@ enum Metadata {
 };
 }
 
+namespace GodotTypeInfo {
+namespace Internal {
+PropertyInfo make_type_info(Variant::Type p_type);
+} // namespace Internal
+} // namespace GodotTypeInfo
+
 // If the compiler fails because it's trying to instantiate the primary 'GetTypeInfo' template
 // instead of one of the specializations, it's most likely because the type 'T' is not supported.
 // If 'T' is a class that inherits 'Object', make sure it can see the actual class declaration
@@ -72,7 +78,7 @@ struct GetTypeInfo<T, std::enable_if_t<!std::is_same_v<T, std::decay_t<T>>>> : G
 		static constexpr Variant::Type VARIANT_TYPE = m_var_type; \
 		static constexpr GodotTypeInfo::Metadata METADATA = GodotTypeInfo::METADATA_NONE; \
 		static inline PropertyInfo get_class_info() { \
-			return PropertyInfo(VARIANT_TYPE, String()); \
+			return GodotTypeInfo::Internal::make_type_info(VARIANT_TYPE); \
 		} \
 	};
 
@@ -82,7 +88,7 @@ struct GetTypeInfo<T, std::enable_if_t<!std::is_same_v<T, std::decay_t<T>>>> : G
 		static constexpr Variant::Type VARIANT_TYPE = m_var_type; \
 		static constexpr GodotTypeInfo::Metadata METADATA = m_metadata; \
 		static inline PropertyInfo get_class_info() { \
-			return PropertyInfo(VARIANT_TYPE, String()); \
+			return GodotTypeInfo::Internal::make_type_info(VARIANT_TYPE); \
 		} \
 	};
 
@@ -163,7 +169,7 @@ struct GetTypeInfo<Variant> {
 		static constexpr Variant::Type VARIANT_TYPE = m_var_type; \
 		static constexpr GodotTypeInfo::Metadata METADATA = GodotTypeInfo::METADATA_NONE; \
 		static inline PropertyInfo get_class_info() { \
-			return PropertyInfo(VARIANT_TYPE, String()); \
+			return GodotTypeInfo::Internal::make_type_info(VARIANT_TYPE); \
 		} \
 	};
 
@@ -233,6 +239,7 @@ struct GetTypeInfo<RequiredResult<T>, std::enable_if_t<std::is_base_of_v<Object,
 namespace GodotTypeInfo {
 namespace Internal {
 String enum_qualified_name_to_class_info_name(const char *p_qualified_name);
+PropertyInfo make_enum_info(const char *p_qualified_name, uint32_t p_usage);
 } // namespace Internal
 } // namespace GodotTypeInfo
 
@@ -243,8 +250,7 @@ String enum_qualified_name_to_class_info_name(const char *p_qualified_name);
 		static constexpr GodotTypeInfo::Metadata METADATA = GodotTypeInfo::METADATA_NONE; \
 		static constexpr char enum_qualified_name[] = #m_bound_name; \
 		static inline PropertyInfo get_class_info() { \
-			return PropertyInfo(Variant::INT, String(), PROPERTY_HINT_NONE, String(), PROPERTY_USAGE_DEFAULT | PROPERTY_USAGE_CLASS_IS_ENUM, \
-					GodotTypeInfo::Internal::enum_qualified_name_to_class_info_name(enum_qualified_name)); \
+			return GodotTypeInfo::Internal::make_enum_info(enum_qualified_name, PROPERTY_USAGE_CLASS_IS_ENUM); \
 		} \
 	};
 
@@ -255,8 +261,7 @@ String enum_qualified_name_to_class_info_name(const char *p_qualified_name);
 		static constexpr GodotTypeInfo::Metadata METADATA = GodotTypeInfo::METADATA_NONE; \
 		static constexpr char enum_qualified_name[] = #m_bound_name; \
 		static inline PropertyInfo get_class_info() { \
-			return PropertyInfo(Variant::INT, String(), PROPERTY_HINT_NONE, String(), PROPERTY_USAGE_DEFAULT | PROPERTY_USAGE_CLASS_IS_BITFIELD, \
-					GodotTypeInfo::Internal::enum_qualified_name_to_class_info_name(enum_qualified_name)); \
+			return GodotTypeInfo::Internal::make_enum_info(enum_qualified_name, PROPERTY_USAGE_CLASS_IS_BITFIELD); \
 		} \
 	}; \
 	template <> \
@@ -265,8 +270,7 @@ String enum_qualified_name_to_class_info_name(const char *p_qualified_name);
 		static constexpr GodotTypeInfo::Metadata METADATA = GodotTypeInfo::METADATA_NONE; \
 		static constexpr char enum_qualified_name[] = #m_bound_name; \
 		static inline PropertyInfo get_class_info() { \
-			return PropertyInfo(Variant::INT, String(), PROPERTY_HINT_NONE, String(), PROPERTY_USAGE_DEFAULT | PROPERTY_USAGE_CLASS_IS_BITFIELD, \
-					GodotTypeInfo::Internal::enum_qualified_name_to_class_info_name(enum_qualified_name)); \
+			return GodotTypeInfo::Internal::make_enum_info(enum_qualified_name, PROPERTY_USAGE_CLASS_IS_BITFIELD); \
 		} \
 	};
 

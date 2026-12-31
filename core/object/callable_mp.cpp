@@ -76,3 +76,13 @@ void CallableCustomMethodPointerBase::_setup(const char *p_base_ptr, uint32_t p_
 
 	h = hash_murmur3_buffer(p_base_ptr, p_ptr_size);
 }
+
+ObjectID CallableCustomMethodPointerBase::_get_living_id(uint64_t p_object_id) {
+	const ObjectID id = ObjectID(p_object_id);
+	return ObjectDB::get_instance(id) == nullptr ? ObjectID() : id;
+}
+
+bool CallableCustomMethodPointerBase::_can_call(uint64_t p_object_id) {
+	ERR_FAIL_NULL_V_MSG(ObjectDB::get_instance(ObjectID(p_object_id)), false, "Invalid Object id '" + uitos(p_object_id) + "', can't call method.");
+	return true;
+}
