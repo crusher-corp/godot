@@ -828,7 +828,10 @@ Ref<ResourceLoader::LoadToken> ResourceLoader::_load_start(const String &p_path,
 			}
 
 			// If we want to ignore cache, but there's another task loading it, we can't add this one to the map.
-			must_not_register = ignoring_cache && thread_load_tasks.has(local_path);
+			// A load that ignores the cache on the current thread is never added: a regular load on another thread
+			// would join it and get a resource that is not the cached one. Nobody else can wait for an unregistered
+			// task, so the ones that run in the pool still have to be registered when possible.
+			must_not_register = ignoring_cache && (p_thread_mode == LOAD_THREAD_FROM_CURRENT || thread_load_tasks.has(local_path));
 			if (must_not_register) {
 				load_token->task_if_unregistered = memnew(ThreadLoadTask(load_task));
 				load_task_ptr = load_token->task_if_unregistered;

@@ -36,6 +36,9 @@ TEST_FORCE_LINK(test_resource)
 #include "core/io/resource_loader.h"
 #include "core/io/resource_saver.h"
 #include "core/object/class_db.h"
+#include "core/os/os.h"
+#include "core/os/semaphore.h"
+#include "core/os/thread.h"
 #include "scene/main/node.h"
 #include "tests/test_utils.h"
 
@@ -624,6 +627,71 @@ TEST_CASE("[Resource] Breaking circular references on save") {
 
 	// Break circular reference to avoid memory leak
 	resource_c->remove_meta("next");
+}
+
+// Loads that ignore the cache stop halfway, until they are released.
+class HeldResourceLoader : public ResourceFormatLoader {
+	GDSOFTCLASS(HeldResourceLoader, ResourceFormatLoader);
+
+public:
+	Semaphore started;
+	Semaphore release;
+
+	virtual Ref<Resource> load(const String &p_path, const String &p_original_path = "", Error *r_error = nullptr, bool p_use_sub_threads = false, float *r_progress = nullptr, CacheMode p_cache_mode = CACHE_MODE_REUSE) override {
+		if (p_cache_mode == CACHE_MODE_IGNORE) {
+			started.post();
+			release.wait();
+		}
+		if (r_error) {
+			*r_error = OK;
+		}
+		return memnew(Resource);
+	}
+	virtual bool recognize_path(const String &p_path, const String &p_for_type = String()) const override { return p_path.ends_with(".held"); }
+	virtual bool handles_type(const String &p_type) const override { return true; }
+};
+
+struct HeldLoad {
+	ResourceLoader::CacheMode cache_mode = ResourceLoader::CACHE_MODE_REUSE;
+	Ref<Resource> resource;
+	SafeFlag done;
+
+	static void run(void *p_load) {
+		HeldLoad *load = static_cast<HeldLoad *>(p_load);
+		load->resource = ResourceLoader::load("res://test.held", "", load->cache_mode);
+		load->done.set();
+	}
+};
+
+TEST_CASE("[Resource] A regular load does not join one that ignores the cache") {
+	Ref<HeldResourceLoader> loader;
+	loader.instantiate();
+	ResourceLoader::add_resource_format_loader(loader, true);
+
+	HeldLoad ignoring;
+	ignoring.cache_mode = ResourceLoader::CACHE_MODE_IGNORE;
+	Thread ignoring_thread;
+	ignoring_thread.start(&HeldLoad::run, &ignoring);
+	loader->started.wait();
+
+	HeldLoad regular;
+	Thread regular_thread;
+	regular_thread.start(&HeldLoad::run, &regular);
+	// Ends at once, or never when it waits for the other load.
+	for (int i = 0; i < 2000 && !regular.done.is_set(); i++) {
+		OS::get_singleton()->delay_usec(1000);
+	}
+	CHECK_MESSAGE(regular.done.is_set(), "The regular load should not wait for the one that ignores the cache.");
+
+	loader->release.post();
+	ignoring_thread.wait_to_finish();
+	regular_thread.wait_to_finish();
+	ResourceLoader::remove_resource_format_loader(loader);
+
+	REQUIRE(regular.resource.is_valid());
+	REQUIRE(ignoring.resource.is_valid());
+	CHECK(regular.resource != ignoring.resource);
+	CHECK(ResourceCache::get_ref("res://test.held") == regular.resource);
 }
 
 } // namespace TestResource
