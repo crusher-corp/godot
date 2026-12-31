@@ -31,7 +31,11 @@
 #pragma once
 
 #include "core/object/worker_thread_pool.h"
+#include "core/os/condition_variable.h"
+#include "core/os/mutex.h"
 #include "core/os/process_id.h"
+#include "core/os/thread.h"
+#include "core/templates/list.h"
 #include "editor/export/editor_export_preset.h"
 
 class DirAccess;
@@ -128,6 +132,48 @@ public:
 		~PackHasher();
 	};
 
+	// Stores packed files on a thread of its own, in the order they were added, while the next files are prepared.
+	class PackWriter {
+		struct Item {
+			int64_t file = 0;
+			Ref<EditorExportPreset> preset;
+			Ref<FileAccess> pack; // Null to store the file on its own at `target_path`.
+			String target_path;
+			String path;
+			Vector<uint8_t> data;
+		};
+
+		struct Stored {
+			int64_t file = 0;
+			uint64_t ofs = 0;
+			bool encrypted = false;
+		};
+
+		static constexpr int64_t MAX_PENDING_SIZE = 256 * 1024 * 1024; // The files wait in memory.
+
+		Thread thread;
+		BinaryMutex mutex;
+		ConditionVariable item_added;
+		ConditionVariable item_stored;
+		List<Item> items;
+		int64_t pending_size = 0; // Includes the file being stored.
+		int64_t pending_count = 0;
+		bool quit = false;
+		Error error = OK;
+
+		LocalVector<Stored> stored; // Only used by the writer while files are pending.
+
+		static void _thread_func(void *p_writer);
+		Error _store(const Item &p_item);
+
+	public:
+		// Returns the error of an earlier file, if there was one.
+		Error add(int64_t p_file, const Ref<EditorExportPreset> &p_preset, const Ref<FileAccess> &p_pack, const String &p_target_path, const String &p_path, const Vector<uint8_t> &p_data);
+		Error flush();
+		Error finish(Vector<SavedData> &r_files);
+		~PackWriter();
+	};
+
 	struct PackData {
 		String path;
 		String salt;
@@ -137,6 +183,7 @@ public:
 		Vector<SharedObject> *so_files = nullptr;
 		bool use_sparse_pck = false;
 		PackHasher hasher;
+		PackWriter writer;
 	};
 
 	static bool _store_header(Ref<FileAccess> p_fd, bool p_enc, bool p_sparse, uint64_t &r_file_base_ofs, uint64_t &r_dir_base_ofs, const String &p_salt);
@@ -203,13 +250,17 @@ private:
 		bool used = false;
 	};
 
+	class ReadAhead;
+
+	static bool _is_export_cached(const FileExportCache *p_entry, const String &p_path, uint64_t &r_modified_time, String &r_md5);
+
 	bool _export_customize_dictionary(Dictionary &dict, LocalVector<Ref<EditorExportPlugin>> &customize_resources_plugins);
 	bool _export_customize_array(Array &array, LocalVector<Ref<EditorExportPlugin>> &customize_resources_plugins);
 	bool _export_customize_object(Object *p_object, LocalVector<Ref<EditorExportPlugin>> &customize_resources_plugins);
 	bool _export_customize_scene_resources(Node *p_root, Node *p_node, LocalVector<Ref<EditorExportPlugin>> &customize_resources_plugins);
 	bool _is_editable_ancestor(Node *p_root, Node *p_node);
 
-	String _export_customize(const String &p_path, LocalVector<Ref<EditorExportPlugin>> &customize_resources_plugins, LocalVector<Ref<EditorExportPlugin>> &customize_scenes_plugins, HashMap<String, FileExportCache> &export_cache, const String &export_base_path, bool p_force_save);
+	String _export_customize(const String &p_path, LocalVector<Ref<EditorExportPlugin>> &customize_resources_plugins, LocalVector<Ref<EditorExportPlugin>> &customize_scenes_plugins, HashMap<String, FileExportCache> &export_cache, const String &export_base_path, bool p_force_save, ReadAhead &p_read_ahead);
 
 protected:
 	struct ExportNotifier {

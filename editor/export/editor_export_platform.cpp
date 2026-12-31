@@ -46,8 +46,11 @@
 #include "core/io/zip_io.h"
 #include "core/math/random_pcg.h"
 #include "core/object/class_db.h"
+#include "core/os/condition_variable.h"
+#include "core/os/mutex.h"
 #include "core/os/os.h"
 #include "core/os/shared_object.h"
+#include "core/os/thread.h"
 #include "core/string/translation.h"
 #include "core/version.h"
 #include "editor/editor_node.h"
@@ -63,6 +66,7 @@
 #include "scene/main/node.h"
 #include "scene/resources/packed_scene.h"
 #include "scene/resources/texture.h"
+#include "servers/rendering/rendering_server.h"
 
 class EditorExportSaveProxy {
 	HashSet<String> saved_paths;
@@ -483,6 +487,122 @@ EditorExportPlatform::PackHasher::~PackHasher() {
 	}
 }
 
+Error EditorExportPlatform::PackWriter::_store(const Item &p_item) {
+	const bool packed = p_item.pack.is_valid();
+	Ref<FileAccess> f = packed ? p_item.pack : FileAccess::open(p_item.target_path, FileAccess::WRITE);
+	ERR_FAIL_COND_V_MSG(f.is_null(), ERR_FILE_CANT_OPEN, "Can't open file for writing: " + p_item.target_path);
+
+	Stored result;
+	result.file = p_item.file;
+	result.ofs = packed ? f->get_position() : 0;
+	RETURN_IF_ERROR(_encrypt_and_store_data(f, p_item.preset, p_item.path, p_item.data, result.encrypted));
+
+	if (packed) {
+		ERR_FAIL_COND_V(f->get_position() - result.ofs < (uint64_t)p_item.data.size(), ERR_FILE_CANT_WRITE);
+
+		int pad = _get_pad(PCK_PADDING, f->get_position());
+		for (int i = 0; i < pad; i++) {
+			f->store_8(0);
+		}
+	}
+
+	stored.push_back(result);
+	return OK;
+}
+
+void EditorExportPlatform::PackWriter::_thread_func(void *p_writer) {
+	Thread::set_name("Pack writer");
+	PackWriter *writer = (PackWriter *)p_writer;
+
+	MutexLock lock(writer->mutex);
+	while (true) {
+		while (writer->items.is_empty() && !writer->quit) {
+			writer->item_added.wait(lock);
+		}
+		if (writer->quit) {
+			return;
+		}
+
+		Item item = writer->items.front()->get();
+		writer->items.pop_front();
+
+		if (writer->error == OK) {
+			lock.temp_unlock();
+			Error err = writer->_store(item);
+			lock.temp_relock();
+			writer->error = err;
+		}
+
+		writer->pending_size -= item.data.size();
+		writer->pending_count--;
+		writer->item_stored.notify_all();
+	}
+}
+
+Error EditorExportPlatform::PackWriter::add(int64_t p_file, const Ref<EditorExportPreset> &p_preset, const Ref<FileAccess> &p_pack, const String &p_target_path, const String &p_path, const Vector<uint8_t> &p_data) {
+	Item item;
+	item.file = p_file;
+	item.preset = p_preset;
+	item.pack = p_pack;
+	item.target_path = p_target_path;
+	item.path = p_path;
+	item.data = p_data;
+
+#ifdef THREADS_ENABLED
+	if (!thread.is_started()) {
+		thread.start(&PackWriter::_thread_func, this);
+	}
+
+	MutexLock lock(mutex);
+	while (pending_count > 0 && pending_size + p_data.size() > MAX_PENDING_SIZE) {
+		item_stored.wait(lock);
+	}
+	if (error == OK) {
+		pending_size += p_data.size();
+		pending_count++;
+		items.push_back(item);
+		item_added.notify_one();
+	}
+#else
+	if (error == OK) {
+		error = _store(item);
+	}
+#endif
+	return error;
+}
+
+Error EditorExportPlatform::PackWriter::flush() {
+	MutexLock lock(mutex);
+	while (pending_count > 0) {
+		item_stored.wait(lock);
+	}
+	return error;
+}
+
+Error EditorExportPlatform::PackWriter::finish(Vector<SavedData> &r_files) {
+	RETURN_IF_ERROR(flush());
+	SavedData *files = r_files.ptrw();
+	for (const Stored &result : stored) {
+		files[result.file].ofs = result.ofs;
+		files[result.file].encrypted = result.encrypted;
+	}
+	stored.clear();
+	return OK;
+}
+
+EditorExportPlatform::PackWriter::~PackWriter() {
+	if (!thread.is_started()) {
+		return;
+	}
+	{
+		// Files still pending belong to an export that failed or was cancelled.
+		MutexLock lock(mutex);
+		quit = true;
+		item_added.notify_one();
+	}
+	thread.wait_to_finish();
+}
+
 Error EditorExportPlatform::_save_pack_file(const Ref<EditorExportPreset> &p_preset, void *p_userdata, const SaveFileInfo &p_info, const Vector<uint8_t> &p_data) {
 	ERR_FAIL_COND_V_MSG(p_info.file_count < 1, ERR_PARAMETER_RANGE_ERROR, "Must select at least one file to export.");
 
@@ -490,32 +610,21 @@ Error EditorExportPlatform::_save_pack_file(const Ref<EditorExportPreset> &p_pre
 
 	const String simplified_path = simplify_path(p_info.path);
 
-	Ref<FileAccess> ftmp;
-	if (pd->use_sparse_pck) {
-		ftmp = FileAccess::open(pd->path.get_base_dir().path_join(simplified_path.trim_prefix("res://")), FileAccess::WRITE);
-	} else {
-		ftmp = pd->f;
-	}
-
+	// The writer fills in the offset and whether the file was encrypted.
 	SavedData sd;
 	sd.path_utf8 = simplified_path.trim_prefix("res://").utf8();
-	sd.ofs = (pd->use_sparse_pck) ? 0 : pd->f->get_position();
 	sd.size = p_data.size();
 	sd.delta = p_info.delta;
-	RETURN_IF_ERROR(_encrypt_and_store_data(ftmp, p_preset, simplified_path, p_data, sd.encrypted));
-	if (!pd->use_sparse_pck) {
-		ERR_FAIL_COND_V(pd->f->get_position() - sd.ofs < (uint64_t)p_data.size(), ERR_FILE_CANT_WRITE);
-	}
-
-	if (!pd->use_sparse_pck) {
-		int pad = _get_pad(PCK_PADDING, pd->f->get_position());
-		for (int i = 0; i < pad; i++) {
-			pd->f->store_8(0);
-		}
-	}
-
 	pd->file_ofs.push_back(sd);
-	pd->hasher.add(pd->file_ofs.size() - 1, p_data); // MD5 of original file.
+
+	const int64_t file = pd->file_ofs.size() - 1;
+	pd->hasher.add(file, p_data); // MD5 of original file.
+
+	String target_path;
+	if (pd->use_sparse_pck) {
+		target_path = pd->path.get_base_dir().path_join(simplified_path.trim_prefix("res://"));
+	}
+	RETURN_IF_ERROR(pd->writer.add(file, p_preset, pd->use_sparse_pck ? Ref<FileAccess>() : pd->f, target_path, simplified_path, p_data));
 
 	// TRANSLATORS: This is an editor progress label describing the storing of a file.
 	if (pd->ep->step(vformat(TTR("Storing File: %s"), p_info.path), 2 + p_info.file_index * 100 / p_info.file_count, false)) {
@@ -1082,49 +1191,351 @@ bool EditorExportPlatform::_export_customize_scene_resources(Node *p_root, Node 
 	return changed;
 }
 
-String EditorExportPlatform::_export_customize(const String &p_path, LocalVector<Ref<EditorExportPlugin>> &customize_resources_plugins, LocalVector<Ref<EditorExportPlugin>> &customize_scenes_plugins, HashMap<String, FileExportCache> &export_cache, const String &export_base_path, bool p_force_save) {
-	if (!p_force_save && customize_resources_plugins.is_empty() && customize_scenes_plugins.is_empty()) {
-		return p_path; // do none
+// Whether the converted file of an earlier export can be used again. The MD5 is only taken if the modification time doesn't tell.
+bool EditorExportPlatform::_is_export_cached(const FileExportCache *p_entry, const String &p_path, uint64_t &r_modified_time, String &r_md5) {
+	// The destination file must exist (was not erased) or not be needed.
+	const bool usable = p_entry && (p_entry->saved_path.is_empty() || FileAccess::exists(p_entry->saved_path));
+
+	r_modified_time = FileAccess::get_modified_time(p_path);
+	if (usable && p_entry->source_modified_time == r_modified_time) {
+		return true;
 	}
 
-	// Check if a cache exists
-	if (export_cache.has(p_path)) {
-		FileExportCache &fec = export_cache[p_path];
+	r_md5 = FileAccess::get_md5(p_path);
+	if (FileAccess::exists(p_path + ".import")) {
+		// Also consider the import file in the string
+		r_md5 += FileAccess::get_md5(p_path + ".import");
+	}
+	return usable && p_entry->source_md5 == r_md5;
+}
 
-		if (fec.saved_path.is_empty() || FileAccess::exists(fec.saved_path)) {
-			// Destination file exists (was not erased) or not needed
+// Prepares the next files of an export on worker threads: their type, their import settings, their content, and,
+// if they have to be converted, the loaded resource. Export plugins run on the main thread, one file after another,
+// and may change any file, so nothing prepared is used for a file that was modified since the export started.
+class EditorExportPlatform::ReadAhead {
+public:
+	struct Job {
+		SafeFlag done;
+		String path;
+		bool with_content = false;
+		bool in_cache = false;
+		FileExportCache cache_entry;
 
-			uint64_t mod_time = FileAccess::get_modified_time(p_path);
-			if (fec.source_modified_time == mod_time) {
-				// Cached (modified time matches).
-				fec.used = true;
-				return fec.saved_path.is_empty() ? p_path : fec.saved_path;
+		String type;
+		uint64_t modified_time = 0;
+		uint64_t import_modified_time = 0;
+		bool has_import_file = false;
+		Ref<ConfigFile> config;
+		Error config_error = OK;
+
+		bool cache_checked = false;
+		bool cached = false;
+		uint64_t source_modified_time = 0;
+		String source_md5;
+		Ref<Resource> resource;
+		LocalVector<ResourceLoader::DeferredChangedConnection> connections;
+
+		struct Content {
+			uint64_t modified_time = 0;
+			Vector<uint8_t> data;
+		};
+		HashMap<String, Content> contents;
+		int64_t size = 0;
+	};
+
+private:
+	static constexpr uint32_t MAX_JOBS = 64;
+	static constexpr int64_t MAX_SIZE = 256 * 1024 * 1024;
+
+	const LocalVector<String> &paths;
+	const HashSet<String> &features;
+	const HashMap<String, FileExportCache> export_cache; // As it was before the export, the main thread changes the original.
+	const bool customize;
+	const bool convert_text_to_binary;
+	const uint64_t start_time;
+
+	// These are not WorkerThreadPool tasks, because ResourceLoader takes a task to be done with a load only when the
+	// whole task ends, and because loading waits for other tasks, like compiling shaders, which need the pool's threads.
+	LocalVector<Thread *> threads;
+
+	SafeNumeric<int64_t> size;
+
+	BinaryMutex mutex; // Protects what follows.
+	ConditionVariable can_start_job;
+	LocalVector<Job *> jobs; // One per path.
+	uint32_t next_job = 0;
+	uint32_t current = 0;
+	HashSet<String> replaced_extensions;
+	bool stopped = false;
+
+	void _probe(Job &r_job) const {
+		const String import_path = r_job.path + ".import";
+		r_job.modified_time = FileAccess::get_modified_time(r_job.path);
+		r_job.has_import_file = FileAccess::exists(import_path);
+		r_job.import_modified_time = r_job.has_import_file ? FileAccess::get_modified_time(import_path) : 0;
+		r_job.type = ResourceLoader::get_resource_type(r_job.path);
+		r_job.config = Ref<ConfigFile>();
+		r_job.config_error = OK;
+		if (r_job.has_import_file) {
+			r_job.config.instantiate();
+			r_job.config_error = r_job.config->load(import_path);
+		}
+	}
+
+	void _read_content(Job &r_job, const String &p_path) {
+		Job::Content content;
+		content.modified_time = FileAccess::get_modified_time(p_path);
+		if (content.modified_time == 0) {
+			return; // The main thread reports files that can't be read.
+		}
+		content.data = FileAccess::get_file_as_bytes(p_path);
+		r_job.size += content.data.size();
+		size.add(content.data.size());
+		r_job.contents[p_path] = content;
+	}
+
+	void _read(Job &r_job) {
+		String importer;
+		bool convert;
+		if (r_job.has_import_file) {
+			importer = r_job.config->get_value("remap", "importer", String());
+			if (importer == "skip") {
+				return;
 			}
+			convert = customize && importer != "keep";
+		} else {
+			const bool is_text = r_job.path.has_extension("tres") || r_job.path.has_extension("tscn");
+			convert = !r_job.type.is_empty() && (customize || (convert_text_to_binary && is_text));
+		}
 
-			String md5 = FileAccess::get_md5(p_path);
-			if (FileAccess::exists(p_path + ".import")) {
-				// Also consider the import file in the string
-				md5 += FileAccess::get_md5(p_path + ".import");
+		if (convert) {
+			r_job.cached = _is_export_cached(r_job.in_cache ? &r_job.cache_entry : nullptr, r_job.path, r_job.source_modified_time, r_job.source_md5);
+			r_job.cache_checked = true;
+			if (!r_job.cached) {
+				r_job.resource = ResourceLoader::load(r_job.path, r_job.type == "PackedScene" ? "PackedScene" : "", ResourceFormatLoader::CACHE_MODE_IGNORE);
+				return;
 			}
-			if (fec.source_md5 == md5) {
-				// Cached (md5 matches).
-				fec.source_modified_time = mod_time;
-				fec.used = true;
-				return fec.saved_path.is_empty() ? p_path : fec.saved_path;
+			if (!r_job.cache_entry.saved_path.is_empty()) {
+				_read_content(r_job, r_job.cache_entry.saved_path);
+				return;
+			}
+		}
+
+		if (!r_job.has_import_file || importer == "keep") {
+			_read_content(r_job, r_job.path);
+			return;
+		}
+
+		for (const String &key : r_job.config->get_section_keys("remap")) {
+			if (key == "path" || (key.begins_with("path.") && features.has(key.get_slicec('.', 1)))) {
+				_read_content(r_job, r_job.config->get_value("remap", key));
 			}
 		}
 	}
 
-	FileExportCache fec;
-	fec.used = true;
-	fec.source_modified_time = FileAccess::get_modified_time(p_path);
-
-	String md5 = FileAccess::get_md5(p_path);
-	if (FileAccess::exists(p_path + ".import")) {
-		// Also consider the import file in the string
-		md5 += FileAccess::get_md5(p_path + ".import");
+	void _run_job(Job &r_job) {
+		_probe(r_job);
+		if (r_job.with_content && r_job.config_error == OK) {
+			_read(r_job);
+		}
+		r_job.done.set();
 	}
 
+	static void _thread_func(void *p_read_ahead) {
+		Thread::set_name("Export read-ahead");
+		ReadAhead *self = (ReadAhead *)p_read_ahead;
+		MutexLock lock(self->mutex);
+		while (!self->stopped && self->next_job < self->paths.size()) {
+			if (!self->_can_start_job()) {
+				self->can_start_job.wait(lock);
+				continue;
+			}
+			Job *job = self->_start_job();
+			lock.temp_unlock();
+			// Loading must not wait for the main thread, which may be busy in an export plugin.
+			ResourceLoader::set_thread_deferred_connections(&job->connections);
+			self->_run_job(*job);
+			lock.temp_relock();
+		}
+	}
+
+	// The mutex must be locked for these two.
+	bool _can_start_job() const {
+		return next_job < paths.size() && next_job < current + MAX_JOBS && size.get() < MAX_SIZE;
+	}
+
+	Job *_start_job() {
+		Job *job = memnew(Job);
+		job->path = paths[next_job];
+		job->with_content = !replaced_extensions.has(job->path.get_extension());
+		if (const FileExportCache *entry = export_cache.getptr(job->path)) {
+			job->in_cache = true;
+			job->cache_entry = *entry;
+		}
+		jobs[next_job++] = job;
+		return job;
+	}
+
+	// Prepared resources may share others, so this is done for all of them, not only for the current job.
+	void _connect_loaded() {
+		uint32_t end;
+		{
+			MutexLock lock(mutex);
+			end = next_job;
+		}
+		for (uint32_t i = current; i < end; i++) {
+			if (jobs[i]->done.is_set() && !jobs[i]->connections.is_empty()) {
+				ResourceLoader::make_deferred_connections(jobs[i]->connections);
+				jobs[i]->connections.clear();
+			}
+		}
+	}
+
+	void _wait(const Job &p_job) {
+		while (!p_job.done.is_set()) {
+			if (!OS::get_singleton()->is_separate_thread_rendering_enabled()) {
+				// Loading a resource may wait for the rendering server, which runs on this thread.
+				RenderingServer::get_singleton()->sync();
+			}
+			OS::get_singleton()->delay_usec(50);
+		}
+	}
+
+	void _free(uint32_t p_index) {
+		Job *job = jobs[p_index];
+		if (job != nullptr) {
+			size.sub(job->size);
+			memdelete(job);
+			jobs[p_index] = nullptr;
+		}
+	}
+
+	bool _is_unchanged(const String &p_path, uint64_t p_modified_time) const {
+		// Modification times are in seconds: a file from the second the export started in may have changed again.
+		return p_modified_time != 0 && p_modified_time + 1 < start_time && FileAccess::get_modified_time(p_path) == p_modified_time;
+	}
+
+public:
+	// Files have to be asked for in order. The job is valid until the next one is asked for.
+	Job &get_job(uint32_t p_index) {
+		if (p_index > 0) {
+			_free(p_index - 1);
+		}
+
+		Job *started = nullptr;
+		{
+			MutexLock lock(mutex);
+			current = p_index;
+			if (next_job == p_index) {
+				started = _start_job();
+			}
+			if (_can_start_job()) {
+				can_start_job.notify_all();
+			}
+		}
+
+		if (started) {
+			_run_job(*started); // No thread got to it yet.
+		}
+		Job &job = *jobs[p_index];
+		_wait(job);
+		_connect_loaded();
+
+		const String import_path = job.path + ".import";
+		const bool import_unchanged = job.has_import_file ? _is_unchanged(import_path, job.import_modified_time) : !FileAccess::exists(import_path);
+		if (!import_unchanged || !_is_unchanged(job.path, job.modified_time)) {
+			_probe(job);
+			job.cache_checked = false;
+			job.resource = Ref<Resource>();
+		}
+		return job;
+	}
+
+	// The current job, if the cache was checked for it and the file is still the same.
+	Job *get_checked_job() {
+		Job *job = jobs[current];
+		return job->cache_checked && _is_unchanged(job->path, job->modified_time) ? job : nullptr;
+	}
+
+	Vector<uint8_t> get_content(const String &p_path) {
+		const Job::Content *content = jobs[current]->contents.getptr(p_path);
+		if (content && _is_unchanged(p_path, content->modified_time)) {
+			return content->data;
+		}
+		return FileAccess::get_file_as_bytes(p_path);
+	}
+
+	// Plugins usually replace all files of a kind. Preparing the content of such files would be wasted.
+	void set_replaced(bool p_replaced) {
+		const String extension = jobs[current]->path.get_extension();
+		MutexLock lock(mutex);
+		if (p_replaced) {
+			replaced_extensions.insert(extension);
+		} else {
+			replaced_extensions.erase(extension);
+		}
+	}
+
+	ReadAhead(const LocalVector<String> &p_paths, const HashSet<String> &p_features, const HashMap<String, FileExportCache> &p_export_cache, bool p_customize, bool p_convert_text_to_binary) :
+			paths(p_paths), features(p_features), export_cache(p_export_cache), customize(p_customize), convert_text_to_binary(p_convert_text_to_binary), start_time(OS::get_singleton()->get_unix_time()) {
+		jobs.resize_initialized(paths.size());
+#ifdef THREADS_ENABLED
+		// Half of the processors, as the main thread, storing files and compiling shaders need some too.
+		threads.resize(OS::get_singleton()->get_processor_count() / 2);
+		for (Thread *&thread : threads) {
+			thread = memnew(Thread);
+			thread->start(&ReadAhead::_thread_func, this);
+		}
+#endif
+	}
+
+	~ReadAhead() {
+		{
+			MutexLock lock(mutex);
+			stopped = true;
+			can_start_job.notify_all();
+		}
+		for (uint32_t i = current; i < next_job; i++) {
+			_wait(*jobs[i]);
+		}
+		_connect_loaded();
+		for (Thread *thread : threads) {
+			thread->wait_to_finish();
+			memdelete(thread);
+		}
+		for (uint32_t i = current; i < next_job; i++) {
+			_free(i);
+		}
+	}
+};
+
+String EditorExportPlatform::_export_customize(const String &p_path, LocalVector<Ref<EditorExportPlugin>> &customize_resources_plugins, LocalVector<Ref<EditorExportPlugin>> &customize_scenes_plugins, HashMap<String, FileExportCache> &export_cache, const String &export_base_path, bool p_force_save, ReadAhead &p_read_ahead) {
+	if (!p_force_save && customize_resources_plugins.is_empty() && customize_scenes_plugins.is_empty()) {
+		return p_path; // do none
+	}
+
+	uint64_t modified_time = 0;
+	String md5;
+	bool cached;
+	FileExportCache *cache_entry = export_cache.getptr(p_path);
+	ReadAhead::Job *job = p_read_ahead.get_checked_job();
+	if (job) {
+		modified_time = job->source_modified_time;
+		md5 = job->source_md5;
+		cached = job->cached;
+	} else {
+		cached = _is_export_cached(cache_entry, p_path, modified_time, md5);
+	}
+
+	if (cached) {
+		cache_entry->source_modified_time = modified_time;
+		cache_entry->used = true;
+		return cache_entry->saved_path.is_empty() ? p_path : cache_entry->saved_path;
+	}
+
+	FileExportCache fec;
+	fec.used = true;
+	fec.source_modified_time = modified_time;
 	fec.source_md5 = md5;
 
 	// Check if it should convert
@@ -1136,7 +1547,12 @@ String EditorExportPlatform::_export_customize(const String &p_path, LocalVector
 	String save_path;
 
 	if (type == "PackedScene") { // Its a scene.
-		Ref<PackedScene> ps = ResourceLoader::load(p_path, "PackedScene", ResourceFormatLoader::CACHE_MODE_IGNORE);
+		Ref<PackedScene> ps;
+		if (job) {
+			ps = job->resource;
+		} else {
+			ps = ResourceLoader::load(p_path, "PackedScene", ResourceFormatLoader::CACHE_MODE_IGNORE);
+		}
 		ERR_FAIL_COND_V(ps.is_null(), p_path);
 		Node *node = ps->instantiate(PackedScene::GEN_EDIT_STATE_INSTANCE); // Make sure the child scene root gets the correct inheritance chain.
 		ERR_FAIL_NULL_V(node, p_path);
@@ -1170,7 +1586,7 @@ String EditorExportPlatform::_export_customize(const String &p_path, LocalVector
 
 		node->queue_free();
 	} else {
-		Ref<Resource> res = ResourceLoader::load(p_path, "", ResourceFormatLoader::CACHE_MODE_IGNORE);
+		Ref<Resource> res = job ? job->resource : ResourceLoader::load(p_path, "", ResourceFormatLoader::CACHE_MODE_IGNORE);
 		ERR_FAIL_COND_V(res.is_null(), p_path);
 
 		if (!customize_resources_plugins.is_empty()) {
@@ -1542,18 +1958,24 @@ Error EditorExportPlatform::export_project_files(const Ref<EditorExportPreset> &
 	// We initialize index to -1 to allow us to increment the index at the beginning of the loop instead.
 	save_info.file_index = save_info.file_count > 0 ? -1 : 0;
 
+	LocalVector<String> ordered_paths;
+	ordered_paths.reserve(paths.size());
 	for (const String &path : paths) {
+		ordered_paths.push_back(path);
+	}
+	ReadAhead read_ahead(ordered_paths, features, export_cache, !customize_resources_plugins.is_empty() || !customize_scenes_plugins.is_empty(), convert_text_to_binary);
+
+	for (uint32_t path_index = 0; path_index < ordered_paths.size(); path_index++) {
+		const String &path = ordered_paths[path_index];
 		save_info.source_path = path;
 		save_info.file_index++;
 
-		String type = ResourceLoader::get_resource_type(path);
-
-		bool has_import_file = FileAccess::exists(path + ".import");
-		Ref<ConfigFile> config;
+		const ReadAhead::Job &job = read_ahead.get_job(path_index);
+		const String type = job.type;
+		const bool has_import_file = job.has_import_file;
+		Ref<ConfigFile> config = job.config;
 		if (has_import_file) {
-			config.instantiate();
-			err = config->load(path + ".import");
-			if (err != OK) {
+			if (job.config_error != OK) {
 				ERR_PRINT("Could not parse: '" + path + "', not exported.");
 				continue;
 			}
@@ -1605,6 +2027,7 @@ Error EditorExportPlatform::export_project_files(const Ref<EditorExportPreset> &
 				break;
 			}
 		}
+		read_ahead.set_replaced(!do_export);
 		if (!do_export) {
 			continue;
 		}
@@ -1616,7 +2039,7 @@ Error EditorExportPlatform::export_project_files(const Ref<EditorExportPreset> &
 
 			if (importer_type == "keep") {
 				save_info.path = path;
-				err = save_proxy.save_file(p_preset, p_udata, save_info, FileAccess::get_file_as_bytes(path));
+				err = save_proxy.save_file(p_preset, p_udata, save_info, read_ahead.get_content(path));
 				if (err != OK) {
 					return err;
 				}
@@ -1625,7 +2048,7 @@ Error EditorExportPlatform::export_project_files(const Ref<EditorExportPreset> &
 			}
 
 			// Before doing this, try to see if it can be customized.
-			String export_path = _export_customize(path, customize_resources_plugins, customize_scenes_plugins, export_cache, export_base_path, false);
+			String export_path = _export_customize(path, customize_resources_plugins, customize_scenes_plugins, export_cache, export_base_path, false, read_ahead);
 
 			if (export_path != path) {
 				// It was actually customized.
@@ -1664,7 +2087,7 @@ Error EditorExportPlatform::export_project_files(const Ref<EditorExportPreset> &
 				}
 				// Now actual remapped file:
 				save_info.path = export_path;
-				err = save_proxy.save_file(p_preset, p_udata, save_info, FileAccess::get_file_as_bytes(export_path));
+				err = save_proxy.save_file(p_preset, p_udata, save_info, read_ahead.get_content(export_path));
 				if (err != OK) {
 					return err;
 				}
@@ -1691,13 +2114,13 @@ Error EditorExportPlatform::export_project_files(const Ref<EditorExportPreset> &
 					String remap = F;
 					if (remap == "path") {
 						save_info.path = config->get_value("remap", remap);
-						err = save_proxy.save_file(p_preset, p_udata, save_info, FileAccess::get_file_as_bytes(save_info.path));
+						err = save_proxy.save_file(p_preset, p_udata, save_info, read_ahead.get_content(save_info.path));
 					} else if (remap.begins_with("path.")) {
 						String feature = remap.get_slicec('.', 1);
 
 						if (remap_features.has(feature)) {
 							save_info.path = config->get_value("remap", remap);
-							err = save_proxy.save_file(p_preset, p_udata, save_info, FileAccess::get_file_as_bytes(save_info.path));
+							err = save_proxy.save_file(p_preset, p_udata, save_info, read_ahead.get_content(save_info.path));
 						} else {
 							// Remove paths if feature not enabled.
 							config->erase_section_key("remap", remap);
@@ -1740,7 +2163,7 @@ Error EditorExportPlatform::export_project_files(const Ref<EditorExportPreset> &
 			} else {
 				// Customization only happens if plugins did not take care of it before.
 				bool force_binary = convert_text_to_binary && (path.has_extension("tres") || path.has_extension("tscn"));
-				export_path = _export_customize(path, customize_resources_plugins, customize_scenes_plugins, export_cache, export_base_path, force_binary);
+				export_path = _export_customize(path, customize_resources_plugins, customize_scenes_plugins, export_cache, export_base_path, force_binary, read_ahead);
 
 				if (export_path != path) {
 					// Add a remap entry.
@@ -1750,7 +2173,7 @@ Error EditorExportPlatform::export_project_files(const Ref<EditorExportPreset> &
 			}
 
 			save_info.path = export_path;
-			err = save_proxy.save_file(p_preset, p_udata, save_info, FileAccess::get_file_as_bytes(export_path));
+			err = save_proxy.save_file(p_preset, p_udata, save_info, read_ahead.get_content(export_path));
 			if (err != OK) {
 				return err;
 			}
@@ -1974,6 +2397,7 @@ Error EditorExportPlatform::_pack_add_shared_object(const Ref<EditorExportPreset
 
 Error EditorExportPlatform::_remove_pack_file(const Ref<EditorExportPreset> &p_preset, void *p_userdata, const String &p_path) {
 	PackData *pd = (PackData *)p_userdata;
+	RETURN_IF_ERROR(pd->writer.flush());
 
 	SavedData sd;
 	sd.path_utf8 = p_path.utf8();
@@ -2403,6 +2827,11 @@ Error EditorExportPlatform::save_pack(const Ref<EditorExportPreset> &p_preset, b
 		return FAILED;
 	}
 
+	err = pd.writer.finish(pd.file_ofs);
+	if (err != OK) {
+		add_message(EXPORT_MESSAGE_ERROR, TTR("Save PCK"), TTR("Failed to export project files."));
+		return err;
+	}
 	pd.hasher.finish(pd.file_ofs);
 	pd.file_ofs.sort(); // Do sort, so we can do binary search later (where ?).
 
