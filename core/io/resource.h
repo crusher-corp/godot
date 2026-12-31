@@ -68,6 +68,7 @@ protected:
 
 private:
 	friend class ResourceCache;
+	friend class ResourceLoader; // Needs to delay the `changed` signal.
 
 	String name;
 	String path_cache;

@@ -147,6 +147,13 @@ public:
 	static Ref<LoadToken> _load_start(const String &p_path, const String &p_type_hint, LoadThreadMode p_thread_mode, CacheMode p_cache_mode, bool p_for_user = false);
 	static Ref<Resource> _load_complete(LoadToken &p_load_token, Error *r_error);
 
+	// A connection to the `changed` signal of a resource that was loaded outside the main thread.
+	struct DeferredChangedConnection {
+		ObjectID source;
+		Callable callable;
+		uint32_t flags = 0;
+	};
+
 private:
 	static LoadToken *_load_threaded_request_reuse_user_token(const String &p_path);
 	static void _load_threaded_request_setup_user_token(LoadToken *p_token, const String &p_path);
@@ -225,6 +232,7 @@ private:
 	static void _run_load_task(void *p_userdata);
 
 	static thread_local bool import_thread;
+	static thread_local LocalVector<DeferredChangedConnection> *deferred_connections;
 	static thread_local int load_nesting;
 	static thread_local HashMap<int, HashMap<String, Ref<Resource>>> res_ref_overrides; // Outermost key is nesting level.
 	static thread_local ThreadLoadTask *curr_load_task;
@@ -255,6 +263,11 @@ public:
 	static void resource_changed_connect(Resource *p_source, const Callable &p_callable, uint32_t p_flags);
 	static void resource_changed_disconnect(Resource *p_source, const Callable &p_callable);
 	static void resource_changed_emit(Resource *p_source);
+
+	// Loads on this thread add their connections to the list instead of waiting for the main thread to make them.
+	// The main thread has to make them later. Pass null to go back to waiting.
+	static void set_thread_deferred_connections(LocalVector<DeferredChangedConnection> *p_connections) { deferred_connections = p_connections; }
+	static void make_deferred_connections(const LocalVector<DeferredChangedConnection> &p_connections);
 
 	static Ref<Resource> load(const String &p_path, const String &p_type_hint = "", CacheMode p_cache_mode = CACHE_MODE_REUSE, Error *r_error = nullptr);
 	static bool exists(const String &p_path, const String &p_type_hint = "");

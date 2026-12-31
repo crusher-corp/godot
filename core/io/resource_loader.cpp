@@ -571,6 +571,9 @@ void ResourceLoader::_run_load_task(void *p_userdata) {
 		thread_load_mutex_held = false;
 
 		if (!ignoring) {
+			// Setting the path emits `changed`, which locks `thread_load_mutex` within a load. Other threads lock
+			// `ResourceCache::lock` while holding that one, so wait with the signal until the cache is unlocked.
+			res->_block_emit_changed();
 			ResourceCache::lock.lock(); // Check and operations must happen atomically.
 			bool pending_unlock = true;
 			Ref<Resource> old_res = ResourceCache::get_ref(load_task.local_path);
@@ -603,6 +606,7 @@ void ResourceLoader::_run_load_task(void *p_userdata) {
 			if (pending_unlock) {
 				ResourceCache::lock.unlock();
 			}
+			res->_unblock_emit_changed();
 		} else {
 			load_task.resource->set_path_cache(load_task.local_path);
 		}
@@ -1145,7 +1149,11 @@ Ref<Resource> ResourceLoader::_load_complete_inner(LoadToken &p_load_token, Erro
 				}
 			} else {
 				// On non-main threads, we have to queue and call it done when processed.
-				if (!load_task_ptr->resource_changed_connections.is_empty()) {
+				if (deferred_connections) {
+					for (const ThreadLoadTask::ResourceChangedConnection &rcc : load_task_ptr->resource_changed_connections) {
+						deferred_connections->push_back({ rcc.source->get_instance_id(), rcc.callable, rcc.flags });
+					}
+				} else if (!load_task_ptr->resource_changed_connections.is_empty()) {
 					for (const ThreadLoadTask::ResourceChangedConnection &rcc : load_task_ptr->resource_changed_connections) {
 						if (rcc.callable.is_valid()) {
 							MessageQueue::get_main_singleton()->push_callable(callable_mp(rcc.source, &Resource::connect_changed).bind(rcc.callable, rcc.flags));
@@ -1211,6 +1219,17 @@ void ResourceLoader::resource_changed_disconnect(Resource *p_source, const Calla
 			curr_load_task->resource_dependencies.erase(p_source);
 			curr_load_task->resource_changed_connections.remove_at_unordered(i);
 			return;
+		}
+	}
+}
+
+void ResourceLoader::make_deferred_connections(const LocalVector<DeferredChangedConnection> &p_connections) {
+	ERR_FAIL_COND(!Thread::is_main_thread());
+	for (const DeferredChangedConnection &connection : p_connections) {
+		// Either side may be gone already.
+		Resource *source = ObjectDB::get_instance<Resource>(connection.source);
+		if (source && connection.callable.is_valid()) {
+			source->connect_changed(connection.callable, connection.flags);
 		}
 	}
 }
@@ -1799,6 +1818,7 @@ bool ResourceLoader::abort_on_missing_resource = true;
 bool ResourceLoader::timestamp_on_load = false;
 
 thread_local bool ResourceLoader::import_thread = false;
+thread_local LocalVector<ResourceLoader::DeferredChangedConnection> *ResourceLoader::deferred_connections = nullptr;
 thread_local int ResourceLoader::load_nesting = 0;
 thread_local HashMap<int, HashMap<String, Ref<Resource>>> ResourceLoader::res_ref_overrides;
 thread_local ResourceLoader::ThreadLoadTask *ResourceLoader::curr_load_task = nullptr;
