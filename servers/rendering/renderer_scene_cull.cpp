@@ -2337,6 +2337,7 @@ void RendererSceneCull::_light_instance_setup_directional_shadow(int p_shadow_in
 
 		//z_vec points against the camera, like in default opengl
 		real_t z_min_cam = light_basis_z.dot(frustum_centroid_world) - frustum_circumscribing_radius;
+		const real_t depth_radius = frustum_circumscribing_radius; // Without the margin for soft shadows, which only needs width.
 
 		// Expansion for soft shadow is needed regardless of tighter or normal rect, so make it a standalone block.
 		{
@@ -2390,7 +2391,9 @@ void RendererSceneCull::_light_instance_setup_directional_shadow(int p_shadow_in
 		// a pre pass will need to be needed to determine the actual z-near to be used
 
 		// Snap z to very coarse steps to prevent flickering caused by z changing despite x and y being correctly pinned to a grid point.
-		light_view_frustum_rect_max.z = Math::snapped(light_basis_z.dot(frustum_centroid_world) + frustum_circumscribing_radius * 2, frustum_circumscribing_radius) + pancake_size;
+		// Round up to stay in front of the frustum, but by little: the search for soft shadow casters widens with the distance to this plane.
+		const real_t z_step = depth_radius / 4;
+		light_view_frustum_rect_max.z = Math::ceil((light_basis_z.dot(frustum_centroid_world) + depth_radius) / z_step) * z_step + pancake_size;
 
 		{
 			Projection ortho_camera;
@@ -2417,9 +2420,8 @@ void RendererSceneCull::_light_instance_setup_directional_shadow(int p_shadow_in
 				ortho_transform.origin = light_basis_x * texel_snapped_frustum_centroid.x + light_basis_y * texel_snapped_frustum_centroid.y + light_basis_z * light_view_frustum_rect_max.z;
 			}
 
-			Vector2 light_view_fullrect_min = Vector2(texel_snapped_frustum_centroid.x, texel_snapped_frustum_centroid.y) - light_view_fullrect_size / 2;
-			Vector2 light_view_fullrect_max = Vector2(texel_snapped_frustum_centroid.x, texel_snapped_frustum_centroid.y) + light_view_fullrect_size / 2;
-			Vector2 uv_scale = Vector2(1.0 / (light_view_fullrect_max.x - light_view_fullrect_min.x), 1.0 / (light_view_fullrect_max.y - light_view_fullrect_min.y));
+			// The atlas rect this gets multiplied with is the drawn part, so the scale is that of the drawn part too.
+			Vector2 uv_scale = Vector2(1, 1) / view_space_draw_size;
 
 			cull.shadows[p_shadow_index].cascades[i].frustum = Frustum(light_frustum_planes);
 			cull.shadows[p_shadow_index].cascades[i].projection = ortho_camera;
