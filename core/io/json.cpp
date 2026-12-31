@@ -368,10 +368,17 @@ Error JSON::_get_token(const char32_t *p_str, int &r_index, int p_len, Token &r_
 						str += res;
 
 					} else {
-						if (p_str[r_index] == '\n') {
-							r_line++;
+						// Append everything up to the next special character at once.
+						const int start = r_index;
+						char32_t c = p_str[r_index];
+						while (c != 0 && c != '"' && c != '\\') {
+							if (c == '\n') {
+								r_line++;
+							}
+							c = p_str[++r_index];
 						}
-						str += p_str[r_index];
+						str.append_utf32(Span(p_str + start, r_index - start));
+						continue;
 					}
 					r_index++;
 				}
@@ -389,6 +396,21 @@ Error JSON::_get_token(const char32_t *p_str, int &r_index, int p_len, Token &r_
 
 				if (p_str[r_index] == '-' || is_digit(p_str[r_index])) {
 					//a number
+					// Short whole numbers fit a double exactly, no need for the full conversion.
+					const char32_t *digit = &p_str[r_index] + (p_str[r_index] == '-' ? 1 : 0);
+					const char32_t *first_digit = digit;
+					int64_t whole = 0;
+					while (is_digit(*digit) && digit - first_digit < 15) {
+						whole = whole * 10 + (*digit - '0');
+						digit++;
+					}
+					if (digit != first_digit && !is_digit(*digit) && *digit != '.' && *digit != 'e' && *digit != 'E') {
+						r_token.type = TK_NUMBER;
+						r_token.value = p_str[r_index] == '-' ? -double(whole) : double(whole);
+						r_index = digit - p_str;
+						return OK;
+					}
+
 					const char32_t *rptr;
 					double number = String::to_float(&p_str[r_index], &rptr);
 					r_index += (rptr - &p_str[r_index]);
