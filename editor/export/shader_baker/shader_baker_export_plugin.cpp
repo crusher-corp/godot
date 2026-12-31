@@ -32,6 +32,7 @@
 
 #include "core/config/engine.h"
 #include "core/config/project_settings.h"
+#include "core/config/project_settings.h"
 #include "core/io/dir_access.h"
 #include "core/string/string_builder.h"
 #include "core/version.h"
@@ -66,6 +67,7 @@ bool ShaderBakerExportPlugin::_initialize_container_format(const Ref<EditorExpor
 		if (platform->matches_driver(shader_container_driver)) {
 			shader_container_format = platform->create_shader_container_format(p_platform, p_preset);
 			ERR_FAIL_NULL_V_MSG(shader_container_format, false, "Unable to create shader container format for the export platform.");
+			shader_cache_key = platform->get_cache_key(p_platform, p_preset);
 			return true;
 		}
 	}
@@ -81,7 +83,10 @@ void ShaderBakerExportPlugin::_cleanup_container_format() {
 }
 
 bool ShaderBakerExportPlugin::_initialize_cache_directory() {
-	shader_cache_export_path = get_export_base_path().path_join("shader_baker").path_join(shader_cache_platform_name).path_join(shader_container_driver);
+	// Outside of the export base path, as its name changes with the configuration of any export plugin, and that has no effect on shaders.
+	// The device of the editor is part of the path because it decides which SPIR-V the sources are compiled to.
+	String device_name = String(RD::get_singleton()->get_device_api_name()).validate_filename().to_lower();
+	shader_cache_export_path = ProjectSettings::get_singleton()->get_project_data_path().path_join("exported").path_join("shader_baker").path_join(shader_cache_platform_name).path_join(shader_container_driver).path_join(device_name + shader_cache_key.validate_filename());
 
 	if (!DirAccess::dir_exists_absolute(shader_cache_export_path)) {
 		Error err = DirAccess::make_dir_recursive_absolute(shader_cache_export_path);
@@ -111,6 +116,11 @@ bool ShaderBakerExportPlugin::_begin_customize_resources(const Ref<EditorExportP
 	tasks_total = 0;
 	tasks_cancelled = false;
 
+	if (!_initialize_cache_directory()) {
+		_cleanup_container_format();
+		return false;
+	}
+
 	StringBuilder to_hash;
 	to_hash.append("[GodotVersionNumber]");
 	to_hash.append(GODOT_VERSION_NUMBER);
@@ -118,6 +128,9 @@ bool ShaderBakerExportPlugin::_begin_customize_resources(const Ref<EditorExportP
 	to_hash.append(GODOT_VERSION_HASH);
 	to_hash.append("[Renderer]");
 	to_hash.append(shader_cache_renderer_name);
+	// Resources taken from the export cache don't ask for their shaders again, so exports that bake others can't share them.
+	to_hash.append("[ShaderCache]");
+	to_hash.append(shader_cache_export_path);
 	customization_configuration_hash = to_hash.as_string().hash64();
 
 	BitField<RenderingShaderLibrary::FeatureBits> renderer_features = {};
@@ -184,10 +197,6 @@ bool ShaderBakerExportPlugin::_begin_customize_scenes(const Ref<EditorExportPlat
 }
 
 void ShaderBakerExportPlugin::_end_customize_resources() {
-	if (!_initialize_cache_directory()) {
-		return;
-	}
-
 	// Run a progress bar that waits for all shader baking tasks to finish.
 	bool progress_active = true;
 	EditorProgress editor_progress("baking_shaders", TTR("Baking shaders"), tasks_total);
@@ -218,6 +227,13 @@ void ShaderBakerExportPlugin::_end_customize_resources() {
 			WorkerThreadPool::get_singleton()->wait_for_task_completion(task_id);
 		}
 
+		if (!group_item.baked_bytes.is_empty()) {
+			if (!tasks_cancelled) {
+				add_file(shader_cache_user_dir.path_join(group_item.cache_path), group_item.baked_bytes, false);
+			}
+			continue;
+		}
+
 		if (!tasks_cancelled) {
 			WorkResult work_result;
 			{
@@ -241,7 +257,10 @@ void ShaderBakerExportPlugin::_end_customize_resources() {
 	}
 
 	if (!tasks_cancelled) {
-		String file_cache_path = shader_cache_export_path.path_join("file_cache");
+		// Lists the shaders of the resources in the export cache, so it lies beside them.
+		String file_cache_dir = get_export_base_path().path_join("shader_baker");
+		DirAccess::make_dir_recursive_absolute(file_cache_dir);
+		String file_cache_path = file_cache_dir.path_join("file_cache");
 		Ref<FileAccess> cache_list_access = FileAccess::open(file_cache_path, FileAccess::READ_WRITE);
 		if (cache_list_access.is_null()) {
 			cache_list_access = FileAccess::open(file_cache_path, FileAccess::WRITE);
@@ -372,6 +391,29 @@ uint64_t ShaderBakerExportPlugin::_get_customization_configuration_hash() const 
 	return customization_configuration_hash;
 }
 
+// The path of a group holds the hashes of the engine version, the sources and the defines, so a file found there only has to be whole.
+PackedByteArray ShaderBakerExportPlugin::_load_baked_group(ShaderRD *p_shader, const String &p_cache_path, const LocalVector<int> &p_variants) const {
+	String path = shader_cache_export_path.path_join(p_cache_path);
+	if (!FileAccess::exists(path)) {
+		return PackedByteArray();
+	}
+
+	PackedByteArray bytes = FileAccess::get_file_as_bytes(path);
+	Vector<int64_t> variant_sizes = ShaderRD::get_shader_cache_variant_sizes(bytes);
+	if (variant_sizes.size() != (int64_t)p_variants.size()) {
+		return PackedByteArray();
+	}
+
+	for (uint32_t i = 0; i < p_variants.size(); i++) {
+		// The variants must be the ones that would be baked now: project settings enable and disable them.
+		if (p_shader->is_variant_enabled(p_variants[i]) != (variant_sizes[i] > 0)) {
+			return PackedByteArray();
+		}
+	}
+
+	return bytes;
+}
+
 void ShaderBakerExportPlugin::_customize_shader_version(ShaderRD *p_shader, RID p_version) {
 	const int64_t variant_count = p_shader->get_variant_count();
 	const int64_t group_count = p_shader->get_group_count();
@@ -390,10 +432,16 @@ void ShaderBakerExportPlugin::_customize_shader_version(ShaderRD *p_shader, RID 
 		}
 
 		shader_paths_processed.insert(cache_path);
-		groups_to_compile.insert(i);
 
 		group_items[i].cache_path = cache_path;
 		group_items[i].variants = p_shader->get_group_to_variants(i);
+		group_items[i].baked_bytes = _load_baked_group(p_shader, cache_path, group_items[i].variants);
+		if (!group_items[i].baked_bytes.is_empty()) {
+			shader_group_items.push_back(group_items[i]);
+			continue;
+		}
+
+		groups_to_compile.insert(i);
 
 		{
 			MutexLock lock(shader_work_results_mutex);

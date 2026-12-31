@@ -426,6 +426,63 @@ Error EditorExportPlatform::_encrypt_and_store_data(Ref<FileAccess> p_fd, const 
 	return OK;
 }
 
+void EditorExportPlatform::PackHasher::_hash(void *p_job) {
+	Job *job = (Job *)p_job;
+	CryptoCore::md5(job->data.ptr(), job->data.size(), job->hash);
+}
+
+void EditorExportPlatform::PackHasher::_wait_first() {
+	Job *job = jobs[first_pending++];
+	if (job->task != WorkerThreadPool::INVALID_TASK_ID) {
+		WorkerThreadPool::get_singleton()->wait_for_task_completion(job->task);
+		pending_size -= job->data.size();
+	}
+	job->data = Vector<uint8_t>();
+}
+
+void EditorExportPlatform::PackHasher::add(int64_t p_file, const Vector<uint8_t> &p_data) {
+	Job *job = memnew(Job);
+	job->file = p_file;
+	job->data = p_data;
+	jobs.push_back(job);
+
+	if (p_data.size() < MIN_TASK_SIZE) {
+		_hash(job);
+		job->data = Vector<uint8_t>();
+		return;
+	}
+
+	job->task = WorkerThreadPool::get_singleton()->add_native_task(&PackHasher::_hash, job, true, SNAME("PackHasher"));
+	pending_size += p_data.size();
+	while (pending_size > MAX_PENDING_SIZE) {
+		_wait_first();
+	}
+}
+
+void EditorExportPlatform::PackHasher::finish(Vector<SavedData> &r_files) {
+	while (first_pending < jobs.size()) {
+		_wait_first();
+	}
+	SavedData *files = r_files.ptrw();
+	for (Job *job : jobs) {
+		files[job->file].md5.resize(16);
+		memcpy(files[job->file].md5.ptrw(), job->hash, 16);
+		memdelete(job);
+	}
+	jobs.clear();
+	first_pending = 0;
+}
+
+EditorExportPlatform::PackHasher::~PackHasher() {
+	// An export that failed or was cancelled still has to wait for its tasks.
+	while (first_pending < jobs.size()) {
+		_wait_first();
+	}
+	for (Job *job : jobs) {
+		memdelete(job);
+	}
+}
+
 Error EditorExportPlatform::_save_pack_file(const Ref<EditorExportPreset> &p_preset, void *p_userdata, const SaveFileInfo &p_info, const Vector<uint8_t> &p_data) {
 	ERR_FAIL_COND_V_MSG(p_info.file_count < 1, ERR_PARAMETER_RANGE_ERROR, "Must select at least one file to export.");
 
@@ -457,17 +514,8 @@ Error EditorExportPlatform::_save_pack_file(const Ref<EditorExportPreset> &p_pre
 		}
 	}
 
-	// Store MD5 of original file.
-	{
-		unsigned char hash[16];
-		CryptoCore::md5(p_data.ptr(), p_data.size(), hash);
-		sd.md5.resize(16);
-		for (int i = 0; i < 16; i++) {
-			sd.md5.write[i] = hash[i];
-		}
-	}
-
 	pd->file_ofs.push_back(sd);
+	pd->hasher.add(pd->file_ofs.size() - 1, p_data); // MD5 of original file.
 
 	// TRANSLATORS: This is an editor progress label describing the storing of a file.
 	if (pd->ep->step(vformat(TTR("Storing File: %s"), p_info.path), 2 + p_info.file_index * 100 / p_info.file_count, false)) {
@@ -687,13 +735,23 @@ void EditorExportPlatform::_export_find_dependencies(const String &p_path, HashS
 	}
 }
 
-void EditorExportPlatform::_edit_files_with_filter(Ref<DirAccess> &da, const Vector<String> &p_filters, HashSet<String> &r_list, bool exclude) {
+static bool _matches_any_filter(const String &p_path, const Vector<String> &p_filters) {
+	// Test also against path without res:// so that filters like `file.txt` can work.
+	const String path_no_prefix = p_path.replace("res://", "");
+	for (const String &filter : p_filters) {
+		if (p_path.matchn(filter) || path_no_prefix.matchn(filter)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+void EditorExportPlatform::_add_files_with_filter(Ref<DirAccess> &da, const Vector<String> &p_filters, HashSet<String> &r_list) {
 	da->list_dir_begin();
 	String cur_dir = da->get_current_dir().replace_char('\\', '/');
 	if (!cur_dir.ends_with("/")) {
 		cur_dir += "/";
 	}
-	String cur_dir_no_prefix = cur_dir.replace("res://", "");
 
 	Vector<String> dirs;
 	String f = da->get_next();
@@ -702,16 +760,8 @@ void EditorExportPlatform::_edit_files_with_filter(Ref<DirAccess> &da, const Vec
 			dirs.push_back(f);
 		} else {
 			String fullpath = cur_dir + f;
-			// Test also against path without res:// so that filters like `file.txt` can work.
-			String fullpath_no_prefix = cur_dir_no_prefix + f;
-			for (int i = 0; i < p_filters.size(); ++i) {
-				if (fullpath.matchn(p_filters[i]) || fullpath_no_prefix.matchn(p_filters[i])) {
-					if (!exclude) {
-						r_list.insert(fullpath);
-					} else {
-						r_list.erase(fullpath);
-					}
-				}
+			if (_matches_any_filter(fullpath, p_filters)) {
+				r_list.insert(fullpath);
 			}
 		}
 		f = da->get_next();
@@ -730,7 +780,7 @@ void EditorExportPlatform::_edit_files_with_filter(Ref<DirAccess> &da, const Vec
 		}
 
 		da->change_dir(dir);
-		_edit_files_with_filter(da, p_filters, r_list, exclude);
+		_add_files_with_filter(da, p_filters, r_list);
 		da->change_dir("..");
 	}
 }
@@ -749,9 +799,23 @@ void EditorExportPlatform::_edit_filter_list(HashSet<String> &r_list, const Stri
 		filters.push_back(f);
 	}
 
+	if (exclude) {
+		// Only the files in the list can be removed from it, which are far fewer than the files of the project.
+		LocalVector<String> excluded;
+		for (const String &path : r_list) {
+			if (_matches_any_filter(path, filters)) {
+				excluded.push_back(path);
+			}
+		}
+		for (const String &path : excluded) {
+			r_list.erase(path);
+		}
+		return;
+	}
+
 	Ref<DirAccess> da = DirAccess::create(DirAccess::ACCESS_RESOURCES);
 	ERR_FAIL_COND(da.is_null());
-	_edit_files_with_filter(da, filters, r_list, exclude);
+	_add_files_with_filter(da, filters, r_list);
 }
 
 HashSet<String> EditorExportPlatform::get_features(const Ref<EditorExportPreset> &p_preset, bool p_debug) const {
@@ -2333,6 +2397,7 @@ Error EditorExportPlatform::save_pack(const Ref<EditorExportPreset> &p_preset, b
 		return FAILED;
 	}
 
+	pd.hasher.finish(pd.file_ofs);
 	pd.file_ofs.sort(); // Do sort, so we can do binary search later (where ?).
 
 	int dir_padding = _get_pad(PCK_PADDING, f->get_position());

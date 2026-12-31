@@ -265,6 +265,8 @@ public:
 
 	static Vector<RD::ShaderStageSPIRVData> compile_stages(const Vector<String> &p_stage_sources, const Vector<uint64_t> &p_dynamic_buffers);
 	static PackedByteArray save_shader_cache_bytes(const LocalVector<int> &p_variants, const Vector<Vector<uint8_t>> &p_variant_data);
+	// The size of each variant in a file made by save_shader_cache_bytes(), or nothing if the file is not whole.
+	static Vector<int64_t> get_shader_cache_variant_sizes(const PackedByteArray &p_bytes);
 
 	Vector<String> version_build_variant_stage_sources(RID p_version, int p_variant);
 	RenderingServerTypes::ShaderNativeSourceCode version_get_native_source_code(RID p_version);

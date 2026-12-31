@@ -4783,16 +4783,23 @@ void RichTextLabel::_remove_frame(HashSet<Item *> &r_erase_list, ItemFrame *p_fr
 }
 
 bool RichTextLabel::remove_paragraph(int p_paragraph, bool p_no_invalidate) {
+	return remove_paragraphs(p_paragraph, 1, p_no_invalidate);
+}
+
+// Every item after the removed paragraphs has to be visited, so removing many at once costs as much as removing one.
+bool RichTextLabel::remove_paragraphs(int p_paragraph, int p_count, bool p_no_invalidate) {
 	_stop_thread();
 	MutexLock data_lock(data_mutex);
 
-	if (p_paragraph >= (int)main->lines.size() || p_paragraph < 0) {
+	const int line_count = main->lines.size();
+	if (p_paragraph >= line_count || p_paragraph < 0 || p_count <= 0) {
 		return false;
 	}
+	const int count = MIN(p_count, line_count - p_paragraph);
 
 	stack_externally_modified = true;
 
-	if (main->lines.size() == 1) {
+	if (count == line_count) {
 		// Clear all.
 		main->_clear_children();
 		current = main;
@@ -4803,13 +4810,15 @@ bool RichTextLabel::remove_paragraph(int p_paragraph, bool p_no_invalidate) {
 		current_char_ofs = 0;
 	} else {
 		HashSet<Item *> erase_list;
-		Line &l = main->lines[p_paragraph];
-		int off = l.char_count;
-		for (int i = p_paragraph; i < (int)main->lines.size(); i++) {
-			if (i == p_paragraph) {
+		int off = 0;
+		for (int i = p_paragraph; i < p_paragraph + count; i++) {
+			off += main->lines[i].char_count;
+		}
+		for (int i = p_paragraph; i < line_count; i++) {
+			if (i < p_paragraph + count) {
 				_remove_frame(erase_list, main, i, true, off, 0);
 			} else {
-				_remove_frame(erase_list, main, i, false, off, 1);
+				_remove_frame(erase_list, main, i, false, off, count);
 
 				Item *it_to = (i + 1 < (int)main->lines.size()) ? main->lines[i + 1].from : nullptr;
 				Line &nl = main->lines[i];
@@ -4836,7 +4845,18 @@ bool RichTextLabel::remove_paragraph(int p_paragraph, bool p_no_invalidate) {
 			it->subitems.clear();
 			memdelete(it);
 		}
-		main->lines.remove_at(p_paragraph);
+		for (int i = p_paragraph; i + count < line_count; i++) {
+			Line &to = main->lines[i];
+			Line &from = main->lines[i + count];
+			if (to.accessibility_line_element.is_valid()) {
+				AccessibilityServer::get_singleton()->free_element(to.accessibility_line_element);
+			}
+			to = from;
+			// Moved along with the line, so that the old place does not free them.
+			from.accessibility_line_element = RID();
+			from.accessibility_text_element = RID();
+		}
+		main->lines.resize(line_count - count);
 		current_char_ofs -= off;
 	}
 
@@ -4861,7 +4881,7 @@ bool RichTextLabel::remove_paragraph(int p_paragraph, bool p_no_invalidate) {
 
 	if (p_no_invalidate) {
 		// Do not invalidate cache, only update vertical offsets of the paragraphs after deleted one and scrollbar.
-		int to_line = main->first_invalid_line.load() - 1;
+		int to_line = main->first_invalid_line.load() - count;
 		float total_height = (p_paragraph == 0) ? 0 : _calculate_line_vertical_offset(main->lines[p_paragraph - 1]);
 		for (int i = p_paragraph; i < to_line; i++) {
 			MutexLock lock(main->lines[to_line - 1].text_buf->get_mutex());
@@ -4872,9 +4892,9 @@ bool RichTextLabel::remove_paragraph(int p_paragraph, bool p_no_invalidate) {
 		vscroll->set_max(total_height);
 		updating_scroll = false;
 
-		main->first_invalid_line.store(MAX(main->first_invalid_line.load() - 1, 0));
-		main->first_resized_line.store(MAX(main->first_resized_line.load() - 1, 0));
-		main->first_invalid_font_line.store(MAX(main->first_invalid_font_line.load() - 1, 0));
+		main->first_invalid_line.store(MAX(main->first_invalid_line.load() - count, 0));
+		main->first_resized_line.store(MAX(main->first_resized_line.load() - count, 0));
+		main->first_invalid_font_line.store(MAX(main->first_invalid_font_line.load() - count, 0));
 	} else {
 		// Invalidate cache after the deleted paragraph.
 		main->first_invalid_line.store(MIN(main->first_invalid_line.load(), p_paragraph));

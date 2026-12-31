@@ -34,6 +34,7 @@
 #include "core/io/compression.h"
 #include "core/io/dir_access.h"
 #include "core/io/file_access.h"
+#include "core/io/marshalls.h"
 #include "core/object/worker_thread_pool.h"
 #include "core/os/os.h"
 #include "core/string/string_builder.h"
@@ -1238,6 +1239,32 @@ PackedByteArray ShaderRD::save_shader_cache_bytes(const LocalVector<int> &p_vari
 
 	DEV_ASSERT((bytes.ptrw() + bytes.size()) == bytes_ptr);
 	return bytes;
+}
+
+Vector<int64_t> ShaderRD::get_shader_cache_variant_sizes(const PackedByteArray &p_bytes) {
+	const int64_t header_size = 4 + sizeof(uint32_t) * 2;
+	const uint8_t *bytes_ptr = p_bytes.ptr();
+	if (p_bytes.size() < header_size || memcmp(bytes_ptr, shader_file_header, 4) != 0 || decode_uint32(bytes_ptr + 4) != cache_file_version) {
+		return Vector<int64_t>();
+	}
+
+	Vector<int64_t> sizes;
+	uint32_t variant_count = decode_uint32(bytes_ptr + 8);
+	int64_t offset = header_size;
+	for (uint32_t i = 0; i < variant_count; i++) {
+		if (p_bytes.size() - offset < (int64_t)sizeof(uint32_t)) {
+			return Vector<int64_t>();
+		}
+		int64_t size = decode_uint32(bytes_ptr + offset);
+		offset += sizeof(uint32_t);
+		if (p_bytes.size() - offset < size) {
+			return Vector<int64_t>();
+		}
+		offset += size;
+		sizes.push_back(size);
+	}
+
+	return offset == p_bytes.size() ? sizes : Vector<int64_t>();
 }
 
 String ShaderRD::shader_cache_user_dir;

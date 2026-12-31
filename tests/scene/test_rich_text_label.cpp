@@ -82,6 +82,69 @@ TEST_CASE("[SceneTree][RichTextLabel] Custom minimum size with fit content") {
 	memdelete(test_label);
 }
 
+TEST_CASE("[SceneTree][RichTextLabel] Removing many paragraphs at once") {
+	Window *root = SceneTree::get_singleton()->get_root();
+	RichTextLabel *labels[2];
+	for (RichTextLabel *&label : labels) {
+		label = memnew(RichTextLabel);
+		label->set_size(Size2(200, 100));
+		root->add_child(label);
+		for (int i = 0; i < 12; i++) {
+			label->push_bold();
+			label->add_text(vformat("(%d) ", i));
+			label->pop();
+			label->add_text("line");
+			label->add_newline();
+		}
+	}
+	SceneTree::get_singleton()->process(0);
+
+	const auto check_same = [&]() {
+		SceneTree::get_singleton()->process(0);
+		CHECK(labels[0]->get_parsed_text() == labels[1]->get_parsed_text());
+		CHECK(labels[0]->get_paragraph_count() == labels[1]->get_paragraph_count());
+		CHECK(labels[0]->get_total_character_count() == labels[1]->get_total_character_count());
+		CHECK(labels[0]->get_content_height() == labels[1]->get_content_height());
+		for (int i = 0; i < labels[0]->get_paragraph_count(); i++) {
+			CHECK(labels[0]->get_paragraph_offset(i) == labels[1]->get_paragraph_offset(i));
+		}
+	};
+
+	SUBCASE("From the start, as the editor log does") {
+		CHECK(labels[0]->remove_paragraphs(0, 5, true));
+		for (int i = 0; i < 5; i++) {
+			CHECK(labels[1]->remove_paragraph(0, true));
+		}
+		check_same();
+		CHECK(labels[0]->get_parsed_text().begins_with("(5) line\n(6) line"));
+		for (RichTextLabel *label : labels) {
+			label->add_text("added later");
+			label->add_newline();
+		}
+		check_same();
+	}
+
+	SUBCASE("From the middle") {
+		CHECK(labels[0]->remove_paragraphs(3, 4));
+		for (int i = 0; i < 4; i++) {
+			CHECK(labels[1]->remove_paragraph(3));
+		}
+		check_same();
+	}
+
+	SUBCASE("More than there are") {
+		CHECK(labels[0]->remove_paragraphs(0, 1000));
+		CHECK(labels[0]->get_parsed_text().is_empty());
+		CHECK(labels[0]->get_paragraph_count() == 1);
+		CHECK_FALSE(labels[0]->remove_paragraphs(1, 1));
+		CHECK_FALSE(labels[0]->remove_paragraphs(0, 0));
+	}
+
+	for (RichTextLabel *label : labels) {
+		memdelete(label);
+	}
+}
+
 TEST_CASE("[SceneTree][RichTextLabel] Sizing with fit content") {
 	RichTextLabel *test_label = memnew(RichTextLabel);
 	Window *root = SceneTree::get_singleton()->get_root();

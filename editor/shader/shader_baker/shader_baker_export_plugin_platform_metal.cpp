@@ -54,6 +54,18 @@ RenderingShaderContainerFormat *ShaderBakerExportPluginPlatformMetal::create_sha
 	return memnew(RenderingShaderContainerFormatMetal(profile, true));
 }
 
+String ShaderBakerExportPluginPlatformMetal::get_cache_key(const Ref<EditorExportPlatform> &p_platform, const Ref<EditorExportPreset> &p_preset) const {
+	const String &os_name = p_platform->get_os_name();
+	if (os_name == U"macOS") {
+		return "-" + String(p_preset->get("application/min_macos_version_arm64"));
+	} else if (os_name == U"iOS") {
+		return "-" + String(p_preset->get("application/min_ios_version"));
+	} else if (os_name == U"visionOS") {
+		return "-" + String(p_preset->get("application/min_visionos_version"));
+	}
+	return String();
+}
+
 bool ShaderBakerExportPluginPlatformMetal::matches_driver(const String &p_driver) {
 	return p_driver == "metal";
 }

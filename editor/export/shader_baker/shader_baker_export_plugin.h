@@ -45,6 +45,8 @@ class ShaderBakerExportPluginPlatform : public RefCounted {
 public:
 	virtual RenderingShaderContainerFormat *create_shader_container_format(const Ref<EditorExportPlatform> &p_platform, const Ref<EditorExportPreset> &p_preset) = 0;
 	virtual bool matches_driver(const String &p_driver) = 0;
+	// Names every preset setting that changes the baked shaders, so that they are not reused after it changes.
+	virtual String get_cache_key(const Ref<EditorExportPlatform> &p_platform, const Ref<EditorExportPreset> &p_preset) const { return String(); }
 	virtual ~ShaderBakerExportPluginPlatform() {}
 };
 
@@ -69,11 +71,13 @@ protected:
 		String cache_path;
 		LocalVector<int> variants;
 		LocalVector<WorkerThreadPool::TaskID> variant_tasks;
+		PackedByteArray baked_bytes; // Filled when an earlier export already baked this group.
 	};
 
 	String shader_cache_platform_name;
 	String shader_cache_renderer_name;
-	String shader_cache_export_path;
+	String shader_cache_key;
+	String shader_cache_export_path; // The baked shaders, shared by all exports of the project.
 	RBSet<String> shader_paths_processed;
 	HashMap<String, WorkResult> shader_work_results;
 	Mutex shader_work_results_mutex;
@@ -93,6 +97,7 @@ protected:
 	virtual bool _initialize_container_format(const Ref<EditorExportPlatform> &p_platform, const Ref<EditorExportPreset> &p_preset);
 	virtual void _cleanup_container_format();
 	virtual bool _initialize_cache_directory();
+	PackedByteArray _load_baked_group(ShaderRD *p_shader, const String &p_cache_path, const LocalVector<int> &p_variants) const;
 	virtual bool _begin_customize_resources(const Ref<EditorExportPlatform> &p_platform, const Vector<String> &p_features) override;
 	virtual bool _begin_customize_scenes(const Ref<EditorExportPlatform> &p_platform, const Vector<String> &p_features) override;
 	virtual void _end_customize_resources() override;

@@ -466,8 +466,10 @@ void EditorLog::_add_log_line(LogMessage &p_message, bool p_replace_previous) {
 		}
 	}
 
-	while (log->get_paragraph_count() > line_limit + 1) {
-		log->remove_paragraph(0, true);
+	// Removing lines visits all that stay, so a tenth goes at once instead of one line for each new one.
+	const int excess = log->get_paragraph_count() - (line_limit + 1);
+	if (excess > 0) {
+		log->remove_paragraphs(0, excess + line_limit / 10, true);
 	}
 }
 

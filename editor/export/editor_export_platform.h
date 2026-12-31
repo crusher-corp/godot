@@ -30,6 +30,7 @@
 
 #pragma once
 
+#include "core/object/worker_thread_pool.h"
 #include "core/os/process_id.h"
 #include "editor/export/editor_export_preset.h"
 
@@ -102,6 +103,31 @@ public:
 		}
 	};
 
+	// Takes the MD5 of packed files on worker threads while the next files are read and written.
+	class PackHasher {
+		struct Job {
+			Vector<uint8_t> data;
+			unsigned char hash[16];
+			WorkerThreadPool::TaskID task = WorkerThreadPool::INVALID_TASK_ID;
+			int64_t file = 0;
+		};
+
+		static constexpr int64_t MIN_TASK_SIZE = 64 * 1024; // Smaller files take less time to hash than to hand over.
+		static constexpr int64_t MAX_PENDING_SIZE = 256 * 1024 * 1024; // The files wait in memory.
+
+		LocalVector<Job *> jobs;
+		uint32_t first_pending = 0;
+		int64_t pending_size = 0;
+
+		static void _hash(void *p_job);
+		void _wait_first();
+
+	public:
+		void add(int64_t p_file, const Vector<uint8_t> &p_data);
+		void finish(Vector<SavedData> &r_files);
+		~PackHasher();
+	};
+
 	struct PackData {
 		String path;
 		String salt;
@@ -110,6 +136,7 @@ public:
 		EditorProgress *ep = nullptr;
 		Vector<SharedObject> *so_files = nullptr;
 		bool use_sparse_pck = false;
+		PackHasher hasher;
 	};
 
 	static bool _store_header(Ref<FileAccess> p_fd, bool p_enc, bool p_sparse, uint64_t &r_file_base_ofs, uint64_t &r_dir_base_ofs, const String &p_salt);
@@ -149,7 +176,7 @@ private:
 	static Error _script_save_file(const Ref<EditorExportPreset> &p_preset, void *p_userdata, const SaveFileInfo &p_info, const Vector<uint8_t> &p_data);
 	static Error _script_add_shared_object(const Ref<EditorExportPreset> &p_preset, void *p_userdata, const SharedObject &p_so);
 
-	void _edit_files_with_filter(Ref<DirAccess> &da, const Vector<String> &p_filters, HashSet<String> &r_list, bool exclude);
+	void _add_files_with_filter(Ref<DirAccess> &da, const Vector<String> &p_filters, HashSet<String> &r_list);
 	void _edit_filter_list(HashSet<String> &r_list, const String &p_filter, bool exclude);
 
 	struct FilteredCache {
