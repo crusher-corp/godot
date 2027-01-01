@@ -604,8 +604,11 @@ private:
 		RID screen_probe_shader_version[SCREEN_PROBE_MODE_MAX];
 		RID screen_probe_pipeline[SCREEN_PROBE_MODE_MAX];
 		bool screen_probe_available = false;
+		bool pipelines_created = false;
 
 	} hddagi_shader;
+
+	void _ensure_hddagi_pipelines();
 
 public:
 	static GI *get_singleton() { return singleton; }
@@ -1079,6 +1082,7 @@ public:
 	GiShaderRD shader;
 	RID shader_version;
 	RID pipelines[SHADER_SPECIALIZATION_VARIATIONS][MODE_MAX];
+	RID _get_pipeline(uint32_t p_specialization, Mode p_mode);
 
 	enum FilterMode {
 		FILTER_MODE_BILATERAL,

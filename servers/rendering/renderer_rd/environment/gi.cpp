@@ -347,6 +347,8 @@ void GI::HDDAGI::create(RID p_env, const Vector3 &p_world_anchor, const Vector3 
 	gi = p_gi;
 	version = gi->hddagi_current_version;
 
+	gi->_ensure_hddagi_pipelines();
+
 	cascade_size.x = cascade_size.z = CASCADE_SIZE;
 
 	cascade_format = RendererSceneRenderRD::get_singleton()->environment_get_hddagi_cascade_format(p_env);
@@ -3273,6 +3275,54 @@ GI::~GI() {
 	singleton = nullptr;
 }
 
+// Drivers take seconds to compile all of these at the first start, and most games never use HDDAGI.
+void GI::_ensure_hddagi_pipelines() {
+	if (hddagi_shader.pipelines_created) {
+		return;
+	}
+	hddagi_shader.pipelines_created = true;
+
+	for (int i = 0; i < HDDAGIShader::PRE_PROCESS_MAX; i++) {
+		hddagi_shader.preprocess_pipeline[i] = RD::get_singleton()->compute_pipeline_create(hddagi_shader.preprocess_shader_version[i]);
+	}
+
+	for (int i = 0; i < HDDAGIShader::SCREEN_PROBE_MODE_MAX; i++) {
+		if (hddagi_shader.screen_probe_shader_version[i].is_valid()) {
+			hddagi_shader.screen_probe_pipeline[i] = RD::get_singleton()->compute_pipeline_create(hddagi_shader.screen_probe_shader_version[i]);
+		}
+	}
+
+	const HDDAGIShader::ScreenProbeMode required_modes[] = {
+		HDDAGIShader::SCREEN_PROBE_MODE_SURFACE,
+		HDDAGIShader::SCREEN_PROBE_MODE_DIRECTIONAL_TRACE,
+		HDDAGIShader::SCREEN_PROBE_MODE_DIRECTIONAL_IRRADIANCE,
+		HDDAGIShader::SCREEN_PROBE_MODE_DIRECTIONAL_RESOLVE,
+		HDDAGIShader::SCREEN_PROBE_MODE_APPLY,
+	};
+	hddagi_shader.screen_probe_available = true;
+	for (HDDAGIShader::ScreenProbeMode mode : required_modes) {
+		hddagi_shader.screen_probe_available = hddagi_shader.screen_probe_available && hddagi_shader.screen_probe_pipeline[mode].is_valid();
+	}
+}
+
+// Created at first use: a game needs one or two of the 160 combinations.
+RID GI::_get_pipeline(uint32_t p_specialization, Mode p_mode) {
+	RID &pipeline = pipelines[p_specialization][p_mode];
+	if (pipeline.is_null()) {
+		// The constant ids in gi.glsl are the bit positions of ShaderSpecializations.
+		Vector<RD::PipelineSpecializationConstant> specialization_constants;
+		for (uint32_t id = 0; (1u << id) < SHADER_SPECIALIZATION_VARIATIONS; id++) {
+			RD::PipelineSpecializationConstant sc;
+			sc.type = RD::PIPELINE_SPECIALIZATION_CONSTANT_TYPE_BOOL;
+			sc.constant_id = id;
+			sc.bool_value = p_specialization & (1u << id);
+			specialization_constants.push_back(sc);
+		}
+		pipeline = RD::get_singleton()->compute_pipeline_create(shader.version_get_shader(shader_version, p_mode), specialization_constants);
+	}
+	return pipeline;
+}
+
 void GI::init(SkyRD *p_sky) {
 	sky = p_sky;
 
@@ -3354,7 +3404,6 @@ void GI::init(SkyRD *p_sky) {
 		hddagi_shader.preprocess_shader = hddagi_shader.preprocess.version_create();
 		for (int i = 0; i < HDDAGIShader::PRE_PROCESS_MAX; i++) {
 			hddagi_shader.preprocess_shader_version[i] = hddagi_shader.preprocess.version_get_shader(hddagi_shader.preprocess_shader, i);
-			hddagi_shader.preprocess_pipeline[i] = RD::get_singleton()->compute_pipeline_create(hddagi_shader.preprocess_shader_version[i]);
 		}
 	}
 
@@ -3488,20 +3537,6 @@ void GI::init(SkyRD *p_sky) {
 				continue;
 			}
 			hddagi_shader.screen_probe_shader_version[i] = hddagi_shader.screen_probe.version_get_shader(hddagi_shader.screen_probe_shader, i);
-			if (hddagi_shader.screen_probe_shader_version[i].is_valid()) {
-				hddagi_shader.screen_probe_pipeline[i] = RD::get_singleton()->compute_pipeline_create(hddagi_shader.screen_probe_shader_version[i]);
-			}
-		}
-		const HDDAGIShader::ScreenProbeMode required_modes[] = {
-			HDDAGIShader::SCREEN_PROBE_MODE_SURFACE,
-			HDDAGIShader::SCREEN_PROBE_MODE_DIRECTIONAL_TRACE,
-			HDDAGIShader::SCREEN_PROBE_MODE_DIRECTIONAL_IRRADIANCE,
-			HDDAGIShader::SCREEN_PROBE_MODE_DIRECTIONAL_RESOLVE,
-			HDDAGIShader::SCREEN_PROBE_MODE_APPLY,
-		};
-		hddagi_shader.screen_probe_available = true;
-		for (HDDAGIShader::ScreenProbeMode mode : required_modes) {
-			hddagi_shader.screen_probe_available = hddagi_shader.screen_probe_available && hddagi_shader.screen_probe_pipeline[mode].is_valid();
 		}
 	}
 
@@ -3523,46 +3558,6 @@ void GI::init(SkyRD *p_sky) {
 
 		shader.initialize(gi_modes, defines);
 		shader_version = shader.version_create();
-
-		Vector<RD::PipelineSpecializationConstant> specialization_constants;
-
-		{
-			RD::PipelineSpecializationConstant sc;
-			sc.type = RD::PIPELINE_SPECIALIZATION_CONSTANT_TYPE_BOOL;
-			sc.constant_id = 0; // SHADER_SPECIALIZATION_HALF_RES
-			sc.bool_value = false;
-			specialization_constants.push_back(sc);
-
-			sc.type = RD::PIPELINE_SPECIALIZATION_CONSTANT_TYPE_BOOL;
-			sc.constant_id = 1; // SHADER_SPECIALIZATION_USE_FULL_PROJECTION_MATRIX
-			sc.bool_value = false;
-			specialization_constants.push_back(sc);
-
-			sc.type = RD::PIPELINE_SPECIALIZATION_CONSTANT_TYPE_BOOL;
-			sc.constant_id = 2; // SHADER_SPECIALIZATION_USE_VRS
-			sc.bool_value = false;
-			specialization_constants.push_back(sc);
-
-			sc.constant_id = 3; // SHADER_SPECIALIZATION_HALF_REFLECTIONS
-			specialization_constants.push_back(sc);
-
-			sc.constant_id = 4; // SHADER_SPECIALIZATION_DIFFUSE_ONLY
-			specialization_constants.push_back(sc);
-		}
-
-		for (int v = 0; v < SHADER_SPECIALIZATION_VARIATIONS; v++) {
-			specialization_constants.ptrw()[0].bool_value = (v & SHADER_SPECIALIZATION_HALF_RES) ? true : false;
-			specialization_constants.ptrw()[1].bool_value = (v & SHADER_SPECIALIZATION_USE_FULL_PROJECTION_MATRIX) ? true : false;
-			specialization_constants.ptrw()[2].bool_value = (v & SHADER_SPECIALIZATION_USE_VRS) ? true : false;
-			specialization_constants.ptrw()[3].bool_value = (v & SHADER_SPECIALIZATION_HALF_REFLECTIONS) ? true : false;
-			specialization_constants.ptrw()[4].bool_value = v & SHADER_SPECIALIZATION_DIFFUSE_ONLY;
-			for (int i = 0; i < MODE_MAX; i++) {
-				if (specialization_constants[4].bool_value && ((v & SHADER_SPECIALIZATION_HALF_REFLECTIONS) || (i != MODE_HDDAGI && i != MODE_HDDAGI_BLEND_AMBIENT))) {
-					continue;
-				}
-				pipelines[v][i] = RD::get_singleton()->compute_pipeline_create(shader.version_get_shader(shader_version, i), specialization_constants);
-			}
-		}
 
 		hddagi_ubo = RD::get_singleton()->uniform_buffer_create(sizeof(HDDAGIData));
 
@@ -4078,7 +4073,7 @@ void GI::process_gi(Ref<RenderSceneBuffersRD> p_render_buffers, bool p_use_hddag
 		};
 		RID uniform_set = UniformSetCacheRD::get_singleton()->get_cache_vec(shader.version_get_shader(shader_version, 0), 0, gi_uniforms);
 
-		RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, pipelines[pipeline_specialization][mode]);
+		RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, _get_pipeline(pipeline_specialization, mode));
 		RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set, 0);
 		RD::get_singleton()->compute_list_set_push_constant(compute_list, &push_constant, sizeof(PushConstant));
 
